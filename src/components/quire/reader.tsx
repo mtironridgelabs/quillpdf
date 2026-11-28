@@ -61,6 +61,7 @@ import {
   dismissDefaultAppsPrompt,
   fillLockedForm,
   listenForOpenedPdfs,
+  noteOpenPdf,
   openDefaultApps,
   releaseLockedForm,
   savePdfWithDialog,
@@ -68,7 +69,7 @@ import {
 } from "@/lib/desktop";
 
 type Doc = { name: string; pdf: PDFDocumentProxy };
-type Pending = { name: string; bytes: Uint8Array };
+type Pending = { name: string; bytes: Uint8Array; sourcePath: string | null };
 type HeldNote = StampNote & { id: string };
 type PageSnapshot = {
   bytes: Uint8Array;
@@ -121,6 +122,7 @@ export function Reader() {
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
   const genRef = useRef(0);
   const sessionRef = useRef(0);
+  const openGeneration = useRef(0);
   const dropEpoch = useRef(0);
   const dialogRef = useRef(false);
   const past = useRef<PageSnapshot[]>([]);
@@ -253,10 +255,15 @@ export function Reader() {
     return true;
   }, []);
 
+  const rememberOpen = useCallback((path: string | null) => {
+    const generation = ++openGeneration.current;
+    return noteOpenPdf(path, generation);
+  }, []);
+
   const loadBytes = useCallback(
-    async (name: string, bytes: Uint8Array) => {
+    async (name: string, bytes: Uint8Array, sourcePath: string | null) => {
       if (busyRef.current) return;
-      sessionRef.current += 1;
+      const session = ++sessionRef.current;
       dropEpoch.current += 1;
       setAnswerDrop(null);
       busyRef.current = true;
@@ -266,7 +273,14 @@ export function Reader() {
         setCanUndo(false);
         setDirty(false);
         setPresenting(false);
-        await show(name, bytes, 1);
+        const shown = await show(name, bytes, 1);
+        if (shown && session === sessionRef.current) {
+          try {
+            await rememberOpen(sourcePath);
+          } catch (error) {
+            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+          }
+        }
       } catch (error) {
         toast.error(error instanceof Error ? error.message : "Quill couldn't open that PDF.");
       } finally {
@@ -274,16 +288,16 @@ export function Reader() {
         setBusy(false);
       }
     },
-    [show],
+    [rememberOpen, show],
   );
 
   const requestOpen = useCallback(
-    (name: string, bytes: Uint8Array) => {
+    (name: string, bytes: Uint8Array, sourcePath: string | null) => {
       if (dirty) {
-        setPending({ name, bytes });
+        setPending({ name, bytes, sourcePath });
         return;
       }
-      void loadBytes(name, bytes);
+      void loadBytes(name, bytes, sourcePath);
     },
     [dirty, loadBytes],
   );
@@ -295,7 +309,7 @@ export function Reader() {
         return;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
-      requestOpen(file.name, bytes);
+      requestOpen(file.name, bytes, null);
     },
     [requestOpen],
   );
@@ -473,7 +487,7 @@ export function Reader() {
       toast.success(savedCopyMessage(saved.notice, saved.detail));
       return true;
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Couldn't save a copy.");
+      toast.error(shownError(error, "Couldn't save a copy."));
       return false;
     } finally {
       busyRef.current = false;
@@ -553,7 +567,7 @@ export function Reader() {
           : "Extracted pages downloaded. This document was not changed.",
       );
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Couldn't extract those pages.");
+      toast.error(shownError(error, "Couldn't extract those pages."));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -582,7 +596,14 @@ export function Reader() {
         setCanUndo(false);
         setDirty(false);
         setPageLock(false);
-        await show(savedName, released, pageRef.current);
+        const shown = await show(savedName, released, pageRef.current);
+        if (shown) {
+          try {
+            await rememberOpen(path);
+          } catch (error) {
+            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+          }
+        }
         if (lockedRef.current) {
           toast.error("Quill saved the copy, but the lock is still on it.");
           return;
@@ -593,13 +614,13 @@ export function Reader() {
             : "Saved an unlocked copy. The fields stay fillable, and you can change the pages now.",
         );
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Quill couldn't save that copy.");
+        toast.error(shownError(error, "Quill couldn't save that copy."));
       } finally {
         busyRef.current = false;
         setBusy(false);
       }
     },
-    [show],
+    [rememberOpen, show],
   );
 
   const onZoom = useCallback((factor: number) => {
@@ -676,10 +697,11 @@ export function Reader() {
     setLeaving(false);
     setPageLock(false);
     void previous?.destroy();
-  }, []);
+    if (!busyRef.current) void rememberOpen(null);
+  }, [rememberOpen]);
 
   const requestClose = useCallback(() => {
-    if (!doc) return;
+    if (!doc || busyRef.current) return;
     if (dirty) {
       leaveIntent.current = "document";
       setLeaveKind("document");
@@ -692,6 +714,13 @@ export function Reader() {
 
   const finishLeave = useCallback(
     (action: "keep" | "discard" | "save") => {
+      if (busyRef.current) {
+        if (action === "keep") {
+          leavingRef.current = false;
+          setLeaving(false);
+        }
+        return;
+      }
       const intent = leaveIntent.current;
       if (action === "keep") {
         leavingRef.current = false;
@@ -756,8 +785,8 @@ export function Reader() {
     if (!desktopShell) return;
     let stop = () => {};
     let cancelled = false;
-    void listenForOpenedPdfs((name, bytes) => {
-      requestOpenRef.current(name, bytes);
+    void listenForOpenedPdfs((name, bytes, path) => {
+      requestOpenRef.current(name, bytes, path);
     })
       .then((unlisten) => {
         if (cancelled) unlisten();
@@ -780,6 +809,10 @@ export function Reader() {
       .then(({ getCurrentWindow }) =>
         getCurrentWindow().onCloseRequested((event) => {
           if (allowClose.current) return;
+          if (busyRef.current) {
+            event.preventDefault();
+            return;
+          }
           if (!dirtyRef.current && !leavingRef.current) return;
           event.preventDefault();
           if (leavingRef.current) return;
@@ -1014,7 +1047,7 @@ export function Reader() {
         <header className="q-bar">
           <div className="q-brand">
             {doc ? (
-              <button type="button" className="q-brand-hit" onClick={requestClose} aria-label="Close this PDF">
+              <button type="button" className="q-brand-hit" onClick={requestClose} aria-label="Close this PDF" disabled={busy}>
                 <img className="q-logo" src={appUrl("/quill-logo.png")} alt="" />
               </button>
             ) : (
@@ -1383,7 +1416,7 @@ export function Reader() {
                 onClick={() => {
                   const next = pending;
                   setPending(null);
-                  if (next) void loadBytes(next.name, next.bytes);
+                  if (next) void loadBytes(next.name, next.bytes, next.sourcePath);
                 }}
               >
                 Discard
@@ -1501,6 +1534,12 @@ function pdfBlob(bytes: Uint8Array) {
   const copy = new ArrayBuffer(bytes.byteLength);
   new Uint8Array(copy).set(bytes);
   return new Blob([copy], { type: "application/pdf" });
+}
+
+function shownError(error: unknown, fallback: string): string {
+  if (typeof error === "string" && error.trim()) return error.trim();
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  return fallback;
 }
 
 async function deliverBytes(bytes: Uint8Array, filename: string): Promise<boolean> {
