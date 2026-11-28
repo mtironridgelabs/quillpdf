@@ -252,7 +252,8 @@ fn commit_pdf_copy(open: Option<&Path>, destination: &Path, bytes: &[u8]) -> Res
 }
 
 /// Canonical paths, so `C:\Docs\a.pdf` and `C:\docs\A.PDF` are the same file.
-/// A missing destination is a new file. Any other failure to resolve a path refuses the save.
+/// A missing destination is a new file. A missing open original cannot be that destination,
+/// so the edits can still be saved. Any other failure to resolve either path refuses the save.
 fn refuse_open_original(open: Option<&Path>, destination: &Path) -> Result<(), String> {
     let Some(open) = open.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(());
@@ -264,6 +265,7 @@ fn refuse_open_original(open: Option<&Path>, destination: &Path) -> Result<(), S
     };
     let open_canon = match open.canonicalize() {
         Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(_) => return Err(OPEN_ORIGINAL.to_string()),
     };
     if open_canon == dest_canon {
@@ -953,6 +955,23 @@ mod tests {
         let fresh = dir.path().join("fresh.pdf");
         commit_pdf_copy(Some(&open), &fresh, b"%PDF-1.4\nfresh").expect("new file");
         assert_eq!(fs::read(&fresh).expect("fresh"), b"%PDF-1.4\nfresh");
+    }
+
+    #[test]
+    fn allows_a_save_elsewhere_when_the_open_original_was_deleted() {
+        let dir = ScratchDir::new("save-gone");
+        let open = dir.path().join("open.pdf");
+        fs::write(&open, b"%PDF-1.4\noriginal").expect("seed");
+        let open_canon = open.canonicalize().expect("canonical");
+        fs::remove_file(&open).expect("delete original");
+        let probe = open_canon.canonicalize().expect_err("gone");
+        assert_eq!(probe.kind(), io::ErrorKind::NotFound);
+
+        let dest = dir.path().join("copy.pdf");
+        fs::write(&dest, b"%PDF-1.4\nold").expect("seed dest");
+        commit_pdf_copy(Some(&open_canon), &dest, b"%PDF-1.4\nedits").expect("save elsewhere");
+        assert_eq!(fs::read(&dest).expect("dest"), b"%PDF-1.4\nedits");
+        assert!(!open.exists());
     }
 
     #[test]
