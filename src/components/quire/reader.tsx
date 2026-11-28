@@ -51,6 +51,9 @@ import {
   type PageDestinations,
 } from "@/lib/page-answers";
 import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
+import { invokeMessage } from "@/lib/invoke-message";
+import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile, rejectOversizedPdf } from "@/lib/pdf-limit";
+import { pushUndoSnapshot } from "@/lib/undo-stack";
 import { fieldsFromValues } from "@/lib/raster-fill";
 import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
 import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
@@ -315,8 +318,12 @@ export function Reader() {
         toast.error("Choose a PDF.");
         return;
       }
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      requestOpen(file.name, bytes, null);
+      try {
+        const bytes = await readCappedPdfFile(file);
+        requestOpen(file.name, bytes, null);
+      } catch (error) {
+        toast.error(invokeMessage(error, "Quill couldn't open that PDF."));
+      }
     },
     [requestOpen],
   );
@@ -342,27 +349,16 @@ export function Reader() {
         const notes = notesRef.current.map((note) => ({ ...note }));
         const next = await run(bytes);
         if (session !== sessionRef.current) return false;
+        rejectOversizedPdf(next.byteLength);
         const snapshot = { bytes, values, notes, anchors, destinations, dirty: dirtyBefore };
-        past.current = [...past.current, snapshot].slice(-8);
-        setCanUndo(true);
-        let shown = false;
-        try {
-          shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
-            values,
-            notes: remapNotes(notes, destinations),
-            remap: { anchors, destinations },
-          });
-        } catch (error) {
-          if (session === sessionRef.current && past.current.at(-1) === snapshot) past.current.pop();
-          if (session === sessionRef.current) setCanUndo(past.current.length > 0);
-          throw error;
-        }
-        if (session !== sessionRef.current) return false;
-        if (!shown) {
-          if (past.current.at(-1) === snapshot) past.current.pop();
-          setCanUndo(past.current.length > 0);
-          return false;
-        }
+        const shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
+          values,
+          notes: remapNotes(notes, destinations),
+          remap: { anchors, destinations },
+        });
+        if (session !== sessionRef.current || !shown) return false;
+        past.current = pushUndoSnapshot(past.current, snapshot);
+        setCanUndo(past.current.length > 0);
         setDirty(true);
         return true;
       } catch (error) {
@@ -687,6 +683,7 @@ export function Reader() {
   }, []);
 
   const closeDoc = useCallback(() => {
+    releasePrint();
     sessionRef.current += 1;
     dropEpoch.current += 1;
     setAnswerDrop(null);
@@ -805,15 +802,24 @@ export function Reader() {
     if (!desktopShell) return;
     let stop = () => {};
     let cancelled = false;
-    void listenForOpenedPdfs((name, bytes, path) => {
-      requestOpenRef.current(name, bytes, path);
-    })
+    void listenForOpenedPdfs(
+      (name, bytes, path) => {
+        if (bytes.byteLength > MAX_PDF_BYTES) {
+          toast.error(PDF_TOO_LARGE);
+          return;
+        }
+        requestOpenRef.current(name, bytes, path);
+      },
+      (error) => {
+        toast.error(invokeMessage(error, "Couldn't open that PDF."));
+      },
+    )
       .then((unlisten) => {
         if (cancelled) unlisten();
         else stop = unlisten;
       })
       .catch((error) => {
-        toast.error(error instanceof Error ? error.message : "Couldn't open that PDF.");
+        toast.error(invokeMessage(error, "Couldn't open that PDF."));
       });
     return () => {
       cancelled = true;
@@ -1584,22 +1590,45 @@ function downloadBytes(bytes: Uint8Array, filename: string) {
 let printFrame: HTMLIFrameElement | null = null;
 let printUrl: string | null = null;
 
-function printPdf(bytes: Uint8Array) {
+function releasePrint() {
   if (printFrame) {
+    printFrame.onload = null;
     printFrame.remove();
-    if (printUrl) URL.revokeObjectURL(printUrl);
+    printFrame = null;
   }
-  printUrl = URL.createObjectURL(pdfBlob(bytes));
+  if (printUrl) {
+    URL.revokeObjectURL(printUrl);
+    printUrl = null;
+  }
+}
+
+function printPdf(bytes: Uint8Array) {
+  releasePrint();
+  const url = URL.createObjectURL(pdfBlob(bytes));
+  printUrl = url;
   const frame = document.createElement("iframe");
   frame.className = "q-print-frame";
   frame.title = "Print";
-  frame.src = printUrl;
+  frame.src = url;
   printFrame = frame;
   document.body.appendChild(frame);
   frame.onload = () => {
     const win = frame.contentWindow;
     if (!win) {
-      window.open(printUrl ?? "", "_blank", "noopener");
+      const popup = window.open(url, "_blank", "noopener");
+      frame.remove();
+      if (printFrame === frame) printFrame = null;
+      // Leave the blob URL until the popup closes, the next print, or the document closes.
+      popup?.addEventListener(
+        "pagehide",
+        () => {
+          if (printUrl === url) {
+            URL.revokeObjectURL(url);
+            printUrl = null;
+          }
+        },
+        { once: true },
+      );
       return;
     }
     win.addEventListener(
@@ -1607,6 +1636,10 @@ function printPdf(bytes: Uint8Array) {
       () => {
         frame.remove();
         if (printFrame === frame) printFrame = null;
+        if (printUrl === url) {
+          URL.revokeObjectURL(url);
+          printUrl = null;
+        }
       },
       { once: true },
     );

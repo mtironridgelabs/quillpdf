@@ -1,12 +1,11 @@
 mod pdfium_fill;
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use base64::Engine;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -34,7 +33,6 @@ struct OpenDocument {
 #[derive(serde::Serialize)]
 struct OpenedPdf {
     name: String,
-    base64: String,
     /// Canonical path. The page sends it back when this file is the one on screen.
     path: String,
 }
@@ -76,36 +74,33 @@ fn register_pdf_args(app: &AppHandle, args: &[String]) {
     focus_main(app);
 }
 
+/// Take the next PDF from Explorer and read it in this command.
+/// The size check and the read are not split across two invokes.
+/// `null` means the queue is empty. A file is a prefixed `{ name, path }` plus the bytes.
 #[tauri::command]
-fn take_opened_pdf(queue: State<LaunchQueue>) -> Result<Option<OpenedPdf>, String> {
+fn take_opened_pdf(queue: State<LaunchQueue>) -> Result<tauri::ipc::InvokeResponseBody, String> {
     let path = queue
         .pending
         .lock()
         .map_err(|_| "Quill couldn't read the open-file queue.".to_string())?
         .take();
     let Some(path) = path else {
-        return Ok(None);
+        return Ok(tauri::ipc::InvokeResponseBody::Json("null".into()));
     };
-    let meta =
-        fs::metadata(&path).map_err(|err| format!("Couldn't read {}: {err}", path.display()))?;
-    if meta.len() == 0 {
-        return Err("Quill couldn't read this PDF.".into());
-    }
-    if meta.len() > MAX_PDF_BYTES as u64 {
-        return Err(too_big_message());
-    }
-    let bytes =
-        fs::read(&path).map_err(|err| format!("Couldn't read {}: {err}", path.display()))?;
+    let bytes = read_capped_pdf(&path)?;
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("document.pdf")
         .to_string();
-    Ok(Some(OpenedPdf {
+    let opened = OpenedPdf {
         name,
-        base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         path: path.to_string_lossy().into_owned(),
-    }))
+    };
+    let meta =
+        serde_json::to_vec(&opened).map_err(|_| "Quill couldn't read this PDF.".to_string())?;
+    let packed = pack_prefixed(&meta, &bytes)?;
+    Ok(tauri::ipc::InvokeResponseBody::Raw(packed))
 }
 
 /// The page reports which file is on screen. A later note wins, so a close that
@@ -144,14 +139,16 @@ fn note_open_pdf(
 /// The page sends the bytes and a suggested name. It does not choose the write path.
 /// The save dialog runs here. Bytes land in a temp file in that folder, then replace
 /// the destination. The open original is refused, even under another spelling of the path.
-#[tauri::command]
-async fn save_pdf_copy(
+/// `async` runs this off the window thread so the blocking dialog cannot deadlock it.
+#[tauri::command(async)]
+fn save_pdf_copy(
     app: AppHandle,
-    filename: String,
-    base64: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Option<String>, String> {
-    let bytes = decode_pdf_bytes(&base64)?;
-    let suggested = suggested_pdf_name(&filename);
+    let (meta, bytes) = pdf_request(&request)?;
+    let save: SaveMeta =
+        serde_json::from_slice(meta).map_err(|_| "Couldn't read the PDF bytes.".to_string())?;
+    let suggested = suggested_pdf_name(&save.filename);
     // Taken before the dialog. Closing the document while the dialog is up must not
     // change which file this save is protecting.
     let open = begin_save(&app)?;
@@ -171,7 +168,7 @@ async fn save_pdf_copy(
         .into_path()
         .map_err(|_| "Choose a folder on this computer.".to_string())?;
     let destination = local_pdf_destination(&path)?;
-    commit_pdf_copy(open.as_deref(), &destination, &bytes)?;
+    commit_pdf_copy(open.as_deref(), &destination, bytes)?;
     Ok(Some(destination.display().to_string()))
 }
 
@@ -350,15 +347,7 @@ fn create_temp_pdf(destination: &Path) -> io::Result<(fs::File, TempFile)> {
     for _ in 0..8 {
         let path = parent.join(temp_pdf_name());
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => {
-                return Ok((
-                    file,
-                    TempFile {
-                        path,
-                        armed: true,
-                    },
-                ))
-            }
+            Ok(file) => return Ok((file, TempFile { path, armed: true })),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last_error = Some(err),
             Err(err) => return Err(err),
         }
@@ -425,39 +414,124 @@ fn sync_parent_dir(destination: &Path) {
     }
 }
 
-fn decode_pdf_bytes(base64_text: &str) -> Result<Vec<u8>, String> {
-    let trimmed = base64_text.trim();
-    check_encoded_len(trimmed.len())?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(trimmed)
-        .map_err(|_| "Couldn't read the PDF bytes.".to_string())?;
-    if bytes.len() > MAX_PDF_BYTES {
+/// JSON header in front of a PDF. Same layout as `packPrefixed` in the page.
+const MAX_META_BYTES: usize = 32 * 1024 * 1024;
+
+fn too_big_message() -> String {
+    "This PDF is larger than 256 MB, which is as much as Quill will handle.".to_string()
+}
+
+fn reject_pdf_len(len: u64) -> Result<(), String> {
+    if len == 0 {
+        return Err("Quill couldn't read this PDF.".into());
+    }
+    if len > MAX_PDF_BYTES as u64 {
         return Err(too_big_message());
     }
+    Ok(())
+}
+
+fn read_capped_pdf(path: &Path) -> Result<Vec<u8>, String> {
+    read_pdf_bounded(path, MAX_PDF_BYTES)
+}
+
+/// Metadata is only a fast refusal. The read itself stops after `cap + 1` bytes,
+/// so a file that grows or is replaced between the check and the read is not loaded whole.
+fn read_pdf_bounded(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    let file =
+        fs::File::open(path).map_err(|err| format!("Couldn't read {}: {err}", path.display()))?;
+    let reported = file
+        .metadata()
+        .map_err(|err| format!("Couldn't read {}: {err}", path.display()))?
+        .len();
+    if reported == 0 {
+        return Err("Quill couldn't read this PDF.".into());
+    }
+    if reported > cap as u64 {
+        return Err(too_big_message());
+    }
+    match read_bounded(file, cap) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err == too_big_message() || err == "Quill couldn't read this PDF." => Err(err),
+        Err(err) => Err(format!("Couldn't read {}: {err}", path.display())),
+    }
+}
+
+fn read_bounded<R: Read>(reader: R, cap: usize) -> Result<Vec<u8>, String> {
+    let mut limited = reader.take(cap as u64 + 1);
+    let mut bytes = Vec::new();
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
     if bytes.is_empty() {
         return Err("Quill couldn't read this PDF.".into());
     }
-    let window = bytes.len().min(1024);
-    if !bytes[..window].windows(5).any(|slice| slice == b"%PDF-") {
-        return Err("Quill couldn't read this PDF.".into());
+    if bytes.len() > cap {
+        return Err(too_big_message());
     }
     Ok(bytes)
 }
 
-fn check_encoded_len(len: usize) -> Result<(), String> {
-    if len > max_base64_chars() {
-        Err(too_big_message())
-    } else {
-        Ok(())
+fn require_pdf_bytes(bytes: &[u8]) -> Result<(), String> {
+    reject_pdf_len(bytes.len() as u64)?;
+    let window = bytes.len().min(1024);
+    if !bytes[..window].windows(5).any(|slice| slice == b"%PDF-") {
+        return Err("Quill couldn't read this PDF.".into());
     }
+    Ok(())
 }
 
-fn max_base64_chars() -> usize {
-    MAX_PDF_BYTES / 3 * 4 + 8
+fn split_prefixed(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    if bytes.len() < 4 {
+        return Err("Couldn't read the PDF bytes.".into());
+    }
+    let mut len_bytes = [0u8; 4];
+    len_bytes.copy_from_slice(&bytes[..4]);
+    let meta_len = u32::from_le_bytes(len_bytes) as usize;
+    if meta_len > MAX_META_BYTES || meta_len > bytes.len() - 4 {
+        return Err("Couldn't read the PDF bytes.".into());
+    }
+    Ok((&bytes[4..4 + meta_len], &bytes[4 + meta_len..]))
 }
 
-fn too_big_message() -> String {
-    "This PDF is larger than 256 MB, which is as much as Quill will handle.".to_string()
+fn pack_prefixed(meta: &[u8], pdf: &[u8]) -> Result<Vec<u8>, String> {
+    pack_prefixed_capped(meta, pdf, MAX_PDF_BYTES)
+}
+
+fn pack_prefixed_capped(meta: &[u8], pdf: &[u8], cap: usize) -> Result<Vec<u8>, String> {
+    if pdf.len() > cap {
+        return Err(too_big_message());
+    }
+    if meta.len() > MAX_META_BYTES || meta.len() > u32::MAX as usize {
+        return Err("Couldn't read the PDF bytes.".into());
+    }
+    let mut out = Vec::with_capacity(4 + meta.len() + pdf.len());
+    out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(meta);
+    out.extend_from_slice(pdf);
+    Ok(out)
+}
+
+fn pdf_request<'a>(request: &'a tauri::ipc::Request<'_>) -> Result<(&'a [u8], &'a [u8]), String> {
+    let raw = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => return Err("Couldn't read the PDF bytes.".into()),
+    };
+    let (meta, pdf) = split_prefixed(raw)?;
+    require_pdf_bytes(pdf)?;
+    Ok((meta, pdf))
+}
+
+fn pack_fill_response(
+    fields: &[pdfium_fill::FieldReport],
+    pdf: &[u8],
+) -> Result<tauri::ipc::Response, String> {
+    if pdf.len() > MAX_PDF_BYTES {
+        return Err(too_big_message());
+    }
+    let meta = serde_json::to_vec(&serde_json::json!({ "fields": fields }))
+        .map_err(|_| "Couldn't read the PDF bytes.".to_string())?;
+    Ok(tauri::ipc::Response::new(pack_prefixed(&meta, pdf)?))
 }
 
 /// A file name for the dialog. Never a directory, and never a Windows device name.
@@ -547,7 +621,10 @@ fn pdf_file_name(path: &Path) -> Result<&std::ffi::OsStr, String> {
 /// trailing spaces and dots. `con.pdf` and `con.backup.pdf` are both `con`.
 fn is_reserved_windows_name(name: &str) -> bool {
     let trimmed = name.trim().trim_end_matches([' ', '.']);
-    let stem = trimmed.split_once('.').map(|(stem, _)| stem).unwrap_or(trimmed);
+    let stem = trimmed
+        .split_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(trimmed);
     let stem = stem.trim().trim_end_matches([' ', '.']);
     matches!(
         stem.to_ascii_lowercase().as_str(),
@@ -655,57 +732,59 @@ struct LockedField {
     value: String,
 }
 
-#[derive(serde::Serialize)]
-struct FilledPdf {
-    base64: String,
-    fields: Vec<pdfium_fill::FieldReport>,
+#[derive(serde::Deserialize)]
+struct SaveMeta {
+    filename: String,
+}
+
+#[derive(serde::Deserialize)]
+struct FillMeta {
+    fields: Vec<LockedField>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseMeta {
+    fields: Vec<LockedField>,
+    flatten: bool,
+}
+
+fn field_writes(fields: &[LockedField]) -> Vec<pdfium_fill::FieldWrite<'_>> {
+    fields
+        .iter()
+        .map(|field| pdfium_fill::FieldWrite {
+            name: field.name.as_str(),
+            kind: field.kind.as_str(),
+            value: field.value.as_str(),
+        })
+        .collect()
 }
 
 #[tauri::command]
 fn fill_locked_form(
     app: AppHandle,
-    base64: String,
-    fields: Vec<LockedField>,
-) -> Result<FilledPdf, String> {
-    let bytes = decode_pdf_bytes(&base64)?;
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
+    let (meta, bytes) = pdf_request(&request)?;
+    let fill: FillMeta =
+        serde_json::from_slice(meta).map_err(|_| "Couldn't read the form fields.".to_string())?;
     let library = pdfium_library(&app)?;
-    let writes: Vec<pdfium_fill::FieldWrite> = fields
-        .iter()
-        .map(|field| pdfium_fill::FieldWrite {
-            name: field.name.as_str(),
-            kind: field.kind.as_str(),
-            value: field.value.as_str(),
-        })
-        .collect();
-    let saved = pdfium_fill::fill_locked_form(&library, &bytes, &writes)?;
-    Ok(FilledPdf {
-        base64: base64::engine::general_purpose::STANDARD.encode(saved.bytes),
-        fields: saved.fields,
-    })
+    let writes = field_writes(&fill.fields);
+    let saved = pdfium_fill::fill_locked_form(&library, bytes, &writes)?;
+    pack_fill_response(&saved.fields, &saved.bytes)
 }
 
 #[tauri::command]
 fn release_locked_form(
     app: AppHandle,
-    base64: String,
-    fields: Vec<LockedField>,
-    flatten: bool,
-) -> Result<FilledPdf, String> {
-    let bytes = decode_pdf_bytes(&base64)?;
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
+    let (meta, bytes) = pdf_request(&request)?;
+    let release: ReleaseMeta =
+        serde_json::from_slice(meta).map_err(|_| "Couldn't read the form fields.".to_string())?;
     let library = pdfium_library(&app)?;
-    let writes: Vec<pdfium_fill::FieldWrite> = fields
-        .iter()
-        .map(|field| pdfium_fill::FieldWrite {
-            name: field.name.as_str(),
-            kind: field.kind.as_str(),
-            value: field.value.as_str(),
-        })
-        .collect();
-    let saved = pdfium_fill::release_locked_form(&library, &bytes, &writes, flatten)?;
-    Ok(FilledPdf {
-        base64: base64::engine::general_purpose::STANDARD.encode(saved.bytes),
-        fields: saved.fields,
-    })
+    let writes = field_writes(&release.fields);
+    let saved = pdfium_fill::release_locked_form(&library, bytes, &writes, release.flatten)?;
+    pack_fill_response(&saved.fields, &saved.bytes)
 }
 
 fn pdfium_library(app: &AppHandle) -> Result<PathBuf, String> {
@@ -789,14 +868,16 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_encoded_len, commit_pdf_copy, decode_pdf_bytes, is_network_or_device_path,
-        is_reserved_windows_name, local_pdf_destination, max_base64_chars, pdf_from_arg, remember_open,
-        suggested_pdf_name, write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
+        commit_pdf_copy, is_network_or_device_path, is_reserved_windows_name,
+        local_pdf_destination, pack_prefixed, pack_prefixed_capped, pdf_from_arg, read_bounded,
+        read_capped_pdf, read_pdf_bounded, reject_pdf_len, remember_open, require_pdf_bytes,
+        split_prefixed, suggested_pdf_name, write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
     };
-    use base64::Engine;
+    use std::cell::Cell;
     use std::fs;
-    use std::io;
+    use std::io::{self, Read};
     use std::path::{Path, PathBuf};
+    use std::rc::Rc;
 
     #[test]
     fn ignores_flags_and_non_pdf_args() {
@@ -828,7 +909,10 @@ mod tests {
         assert_eq!(suggested_pdf_name(""), "document.pdf");
         assert_eq!(suggested_pdf_name("nul"), "document-nul.pdf");
         assert_eq!(suggested_pdf_name("con.pdf"), "document-con.pdf");
-        assert_eq!(suggested_pdf_name("con.backup.pdf"), "document-con.backup.pdf");
+        assert_eq!(
+            suggested_pdf_name("con.backup.pdf"),
+            "document-con.backup.pdf"
+        );
         assert_eq!(suggested_pdf_name("con.backup"), "document-con.backup.pdf");
     }
 
@@ -851,22 +935,88 @@ mod tests {
     }
 
     #[test]
-    fn the_size_cap_is_256_megabytes() {
+    fn the_size_cap_is_256_megabytes_and_is_applied_before_a_read() {
         assert_eq!(MAX_PDF_BYTES, 256 * 1024 * 1024);
-        assert!(check_encoded_len(max_base64_chars()).is_ok());
-        let message = check_encoded_len(max_base64_chars() + 1).unwrap_err();
+        assert!(reject_pdf_len(MAX_PDF_BYTES as u64).is_ok());
+        let message = reject_pdf_len(MAX_PDF_BYTES as u64 + 1).unwrap_err();
+        assert!(message.contains("256 MB"));
+        assert!(reject_pdf_len(0).is_err());
+
+        let dir = ScratchDir::new("open-cap");
+        let path = dir.path().join("small.pdf");
+        fs::write(&path, b"%PDF-1.4\n").expect("seed");
+        assert_eq!(read_capped_pdf(&path).expect("read"), b"%PDF-1.4\n");
+        let over = dir.path().join("over.pdf");
+        fs::write(&over, vec![b'x'; 40]).expect("over");
+        let message = read_pdf_bounded(&over, 16).unwrap_err();
         assert!(message.contains("256 MB"));
     }
 
     #[test]
-    fn decodes_a_small_pdf_and_rejects_other_bytes() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.7\n");
-        let bytes = decode_pdf_bytes(&encoded).expect("pdf");
-        assert!(bytes.starts_with(b"%PDF-"));
-        assert!(decode_pdf_bytes("").is_err());
+    fn bounded_read_stops_an_oversized_file_after_the_cap() {
+        let dir = ScratchDir::new("bound-read");
+        let path = dir.path().join("over.pdf");
+        let cap = 64usize;
+        fs::write(&path, vec![b'Z'; cap + 400]).expect("seed");
+        let file = fs::File::open(&path).expect("open");
+        let read = Rc::new(Cell::new(0usize));
+        let probe = Probe {
+            inner: file,
+            read: Rc::clone(&read),
+        };
+        let err = read_bounded(probe, cap).expect_err("over cap");
+        assert!(err.contains("256 MB"));
+        assert!(read.get() > 0);
         assert!(
-            decode_pdf_bytes(&base64::engine::general_purpose::STANDARD.encode(b"hello")).is_err()
+            read.get() <= cap + 1,
+            "read {} bytes, cap is {cap}",
+            read.get()
         );
+        assert_eq!(fs::metadata(&path).expect("meta").len(), (cap + 400) as u64);
+    }
+
+    #[test]
+    fn pack_prefixed_rejects_an_oversized_pdf_before_copying() {
+        let err = pack_prefixed_capped(br#"{"filename":"a.pdf"}"#, b"12345", 4).unwrap_err();
+        assert!(err.contains("256 MB"));
+        let packed = pack_prefixed_capped(br#"{"filename":"a.pdf"}"#, b"%PDF", 4).expect("fits");
+        let (_meta, pdf) = split_prefixed(&packed).expect("split");
+        assert_eq!(pdf, b"%PDF");
+    }
+
+    #[test]
+    fn accepts_pdf_bytes_and_rejects_other_bytes() {
+        assert!(require_pdf_bytes(b"%PDF-1.7\n").is_ok());
+        assert!(require_pdf_bytes(b"").is_err());
+        assert!(require_pdf_bytes(b"hello").is_err());
+    }
+
+    #[test]
+    fn prefixed_payload_round_trips_json_and_pdf_bytes() {
+        let meta =
+            br#"{"filename":"notes.pdf","fields":[{"name":"A","kind":"text","value":"Ada"}]}"#;
+        let pdf = b"%PDF-1.4\n";
+        let packed = pack_prefixed(meta, pdf).expect("pack");
+        let (got_meta, got_pdf) = split_prefixed(&packed).expect("split");
+        assert_eq!(got_meta, meta);
+        assert_eq!(got_pdf, pdf);
+        let parsed: serde_json::Value = serde_json::from_slice(got_meta).expect("json");
+        assert_eq!(parsed["filename"], "notes.pdf");
+        assert_eq!(parsed["fields"][0]["value"], "Ada");
+
+        let fields = vec![crate::pdfium_fill::FieldReport {
+            name: "A".into(),
+            status: "skipped".into(),
+            detail: "missing".into(),
+        }];
+        let report = serde_json::to_vec(&serde_json::json!({ "fields": fields })).expect("report");
+        let response = pack_prefixed(&report, b"%PDF-1.7\n").expect("response");
+        let (report_bytes, report_pdf) = split_prefixed(&response).expect("split report");
+        let value: serde_json::Value = serde_json::from_slice(report_bytes).expect("report json");
+        assert_eq!(report_pdf, b"%PDF-1.7\n");
+        assert_eq!(value["fields"][0]["status"], "skipped");
+        assert_eq!(value["fields"][0]["detail"], "missing");
+        assert!(split_prefixed(&[1, 0, 0]).is_err());
     }
 
     #[test]
@@ -985,8 +1135,8 @@ mod tests {
         let blocked = dest.join("nested.pdf");
         let probe = blocked.canonicalize().expect_err("not a directory");
         assert_ne!(probe.kind(), io::ErrorKind::NotFound);
-        let err = commit_pdf_copy(Some(&open), &blocked, b"%PDF-1.4\nchanged")
-            .expect_err("fail closed");
+        let err =
+            commit_pdf_copy(Some(&open), &blocked, b"%PDF-1.4\nchanged").expect_err("fail closed");
         assert!(err.contains("won't overwrite"));
         assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
         assert!(quill_temps(dir.path()).is_empty());
@@ -1041,10 +1191,7 @@ mod tests {
         assert_eq!(open.generation, 2);
         remember_open(&mut open, 4, Some(PathBuf::from("/tmp/new.pdf")), false);
         remember_open(&mut open, 3, None, true);
-        assert_eq!(
-            open.path.as_deref(),
-            Some(Path::new("/tmp/new.pdf"))
-        );
+        assert_eq!(open.path.as_deref(), Some(Path::new("/tmp/new.pdf")));
     }
 
     #[test]
@@ -1061,6 +1208,19 @@ mod tests {
         open.saves = 0;
         remember_open(&mut open, 3, None, false);
         assert_eq!(open.path, None);
+    }
+
+    struct Probe<R> {
+        inner: R,
+        read: Rc<Cell<usize>>,
+    }
+
+    impl<R: Read> Read for Probe<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read.set(self.read.get() + n);
+            Ok(n)
+        }
     }
 
     struct ScratchDir(PathBuf);

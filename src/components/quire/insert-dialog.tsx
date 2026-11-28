@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { Thumb } from "@/components/quire/paint";
+import { readCappedPdfFile } from "@/lib/pdf-limit";
 import { openPdfDocument } from "@/lib/pdfjs-client";
 
 export function InsertDialog({
@@ -43,8 +44,8 @@ export function InsertDialog({
 
   async function choose(file: File | undefined) {
     if (!file) return;
-    const bytes = new Uint8Array(await file.arrayBuffer());
     try {
+      const bytes = await readCappedPdfFile(file);
       const pdf = await openPdfDocument(bytes);
       sourcePdf.current?.destroy();
       sourcePdf.current = pdf;

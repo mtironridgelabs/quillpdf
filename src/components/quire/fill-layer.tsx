@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { NOTE_HEIGHT, NOTE_SIZE, noteBox } from "@/lib/pdf-fill";
 
@@ -52,6 +52,12 @@ export function FillLayer({
 }) {
   const [widgets, setWidgets] = useState<Widget[]>([]);
   const [points, setPoints] = useState<Record<string, { left: number; top: number }>>({});
+  const placed = notes
+    .filter((note) => note.page === pageNumber)
+    .map((note) => ({ id: note.id, x: note.x, y: note.y }));
+  const placedKey = placed.map((note) => `${note.id}:${note.x}:${note.y}`).join("\n");
+  const placedRef = useRef(placed);
+  placedRef.current = placed;
 
   useEffect(() => {
     let cancelled = false;
@@ -98,19 +104,35 @@ export function FillLayer({
           height: Math.max(8, Math.abs(y2 - y1)),
         });
       }
+      setWidgets(next);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pageNumber, pdf, scale]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const current = placedRef.current;
+    void (async () => {
+      if (current.length === 0) {
+        if (!cancelled) setPoints({});
+        return;
+      }
+      const page = await pdf.getPage(pageNumber);
+      const viewport = page.getViewport({ scale });
+      if (cancelled) return;
       const located: Record<string, { left: number; top: number }> = {};
-      for (const note of notes) {
-        if (note.page !== pageNumber) continue;
+      for (const note of current) {
         const [left, top] = viewport.convertToViewportPoint(note.x, note.y);
         located[note.id] = { left, top };
       }
-      setWidgets(next);
       setPoints(located);
     })();
     return () => {
       cancelled = true;
     };
-  }, [notes, pageNumber, pdf, scale]);
+  }, [placedKey, pageNumber, pdf, scale]);
 
   return (
     <div
