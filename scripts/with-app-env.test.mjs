@@ -5,96 +5,20 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import {
-  APP_ENV_REL_PATH,
-  commandInvocation,
-  localPackageBin,
-  mergeAppEnv,
-  parseAppEnv,
-  projectRoot,
-  readAppEnv,
-} from "./with-app-env.mjs";
+import { commandInvocation, localPackageBin, projectRoot } from "./with-app-env.mjs";
 
 const execFileAsync = promisify(execFile);
 const WRAPPER = join(projectRoot(), "scripts/with-app-env.mjs");
-const PRINT_FLAG = "process.stdout.write(String(process.env.VITE_AUTH_ENABLED));";
+const PRINT_OK = "process.stdout.write('ok');";
 
-function makeWorkspace(appEnvJson) {
-  const root = mkdtempSync(join(tmpdir(), "app-env-"));
-  if (appEnvJson !== undefined) {
-    mkdirSync(join(root, ".grok"), { recursive: true });
-    writeFileSync(join(root, APP_ENV_REL_PATH), appEnvJson);
-  }
-  return root;
-}
-
-test("keeps VITE_-prefixed string entries", () => {
-  assert.deepEqual(parseAppEnv('{"VITE_AUTH_ENABLED":"false"}'), {
-    VITE_AUTH_ENABLED: "false",
-  });
-});
-
-test("drops non-VITE keys, non-string values and malformed documents", () => {
-  assert.deepEqual(parseAppEnv('{"DATABASE_URL":"postgres://x","VITE_N":1,"VITE_OK":"y"}'), {
-    VITE_OK: "y",
-  });
-  assert.deepEqual(parseAppEnv("not json"), {});
-  assert.deepEqual(parseAppEnv('["VITE_AUTH_ENABLED"]'), {});
-  assert.deepEqual(parseAppEnv("null"), {});
-});
-
-test("a missing app-env.json is a clean no-op", () => {
-  assert.deepEqual(readAppEnv(makeWorkspace()), {});
-});
-
-test("reads the app env from a workspace", () => {
-  const root = makeWorkspace('{"VITE_AUTH_ENABLED":"false"}');
-  assert.deepEqual(readAppEnv(root), { VITE_AUTH_ENABLED: "false" });
-});
-
-test("an explicit process-env override wins over the file", () => {
-  const merged = mergeAppEnv(
-    { VITE_AUTH_ENABLED: "false" },
-    { VITE_AUTH_ENABLED: "true", PATH: "/usr/bin" },
-  );
-  assert.equal(merged.VITE_AUTH_ENABLED, "true");
-  assert.equal(merged.PATH, "/usr/bin");
-});
-
-test("the template ships auth off", () => {
-  assert.deepEqual(readAppEnv(projectRoot()), { VITE_AUTH_ENABLED: "false" });
-});
-
-test("vite loadEnv resolves the wrapped value", () => {
-  // What `import.meta.env.VITE_AUTH_ENABLED` becomes: loadEnv prefix-matches
-  // process.env, so the wrapper's merge has to land before Vite starts.
-  // Do not `import { loadEnv } from "vite"` here — Vite 8 loads rolldown
-  // native bindings that SIGSEGV the test worker under qemu-user.
-  const root = makeWorkspace('{"VITE_AUTH_ENABLED":"false"}');
-  const merged = mergeAppEnv(readAppEnv(root), { PATH: "/usr/bin" });
-  assert.equal(merged.VITE_AUTH_ENABLED, "false");
-});
-
-test("the wrapped command runs with the app env applied", async () => {
+test("the wrapped command runs and propagates its exit code", async () => {
   const { stdout } = await execFileAsync(process.execPath, [
     WRAPPER,
     process.execPath,
     "-e",
-    PRINT_FLAG,
+    PRINT_OK,
   ]);
-  assert.equal(stdout, "false");
-});
-
-test("the wrapped command sees an explicit override, not the file value", async () => {
-  const { stdout } = await execFileAsync(
-    process.execPath,
-    [WRAPPER, process.execPath, "-e", PRINT_FLAG],
-    { env: { ...process.env, VITE_AUTH_ENABLED: "true" } },
-  );
-  assert.equal(stdout, "true");
-});
-
-test("the wrapper propagates the command's exit code", async () => {
+  assert.equal(stdout, "ok");
   await assert.rejects(
     execFileAsync(process.execPath, [WRAPPER, process.execPath, "-e", "process.exit(3)"]),
     (err) => err.code === 3,
@@ -118,15 +42,15 @@ test("a signal-killed command is never reported as success", async () => {
 test("the CLI still runs when invoked through a symlinked path", async () => {
   // node realpaths import.meta.url but not process.argv[1], so a raw comparison
   // turns the wrapper into a no-op that exits 0 without starting anything.
-  const link = join(mkdtempSync(join(tmpdir(), "app-env-link-")), "scripts");
+  const link = join(mkdtempSync(join(tmpdir(), "quill-run-link-")), "scripts");
   symlinkSync(join(projectRoot(), "scripts"), link);
   const { stdout } = await execFileAsync(process.execPath, [
     join(link, "with-app-env.mjs"),
     process.execPath,
     "-e",
-    PRINT_FLAG,
+    PRINT_OK,
   ]);
-  assert.equal(stdout, "false");
+  assert.equal(stdout, "ok");
 });
 
 function installFakeBin(root, command, relativeBin, body = "") {
@@ -146,7 +70,7 @@ test("a local package bin is run with node instead of a bare command", () => {
   // Windows release v0.1.0 died on `spawn vite ENOENT`: the npm shim is
   // vite.cmd, and spawn does not resolve PATHEXT. The invocation must be
   // this Node plus the package's JS entry, which is what the Unix shim runs.
-  const root = mkdtempSync(join(tmpdir(), "app-env-bin-"));
+  const root = mkdtempSync(join(tmpdir(), "quill-bin-"));
   const script = installFakeBin(root, "vite", "bin/vite.js");
   assert.equal(localPackageBin(root, "vite"), script);
   assert.deepEqual(commandInvocation(root, "vite", ["build"]), {
@@ -156,7 +80,7 @@ test("a local package bin is run with node instead of a bare command", () => {
 });
 
 test("a string bin field is accepted", () => {
-  const root = mkdtempSync(join(tmpdir(), "app-env-bin-"));
+  const root = mkdtempSync(join(tmpdir(), "quill-bin-"));
   const packageDir = join(root, "node_modules", "vite");
   mkdirSync(join(packageDir, "bin"), { recursive: true });
   writeFileSync(join(packageDir, "package.json"), JSON.stringify({ bin: "bin/vite.js" }));
@@ -165,7 +89,7 @@ test("a string bin field is accepted", () => {
 });
 
 test("a bin path that escapes the package is ignored", () => {
-  const root = mkdtempSync(join(tmpdir(), "app-env-bin-"));
+  const root = mkdtempSync(join(tmpdir(), "quill-bin-"));
   const packageDir = join(root, "node_modules", "vite");
   mkdirSync(packageDir, { recursive: true });
   writeFileSync(
@@ -181,7 +105,7 @@ test("a bin path that escapes the package is ignored", () => {
 });
 
 test("absolute commands, missing packages, and non-JS bins are not rewritten", () => {
-  const root = mkdtempSync(join(tmpdir(), "app-env-bin-"));
+  const root = mkdtempSync(join(tmpdir(), "quill-bin-"));
   assert.deepEqual(commandInvocation(root, process.execPath, ["-e", "1"]), {
     command: process.execPath,
     args: ["-e", "1"],
