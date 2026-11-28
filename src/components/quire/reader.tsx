@@ -52,7 +52,7 @@ import {
 } from "@/lib/page-answers";
 import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
 import { invokeMessage } from "@/lib/invoke-message";
-import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile } from "@/lib/pdf-limit";
+import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile, rejectOversizedPdf } from "@/lib/pdf-limit";
 import { pushUndoSnapshot } from "@/lib/undo-stack";
 import { fieldsFromValues } from "@/lib/raster-fill";
 import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
@@ -349,27 +349,16 @@ export function Reader() {
         const notes = notesRef.current.map((note) => ({ ...note }));
         const next = await run(bytes);
         if (session !== sessionRef.current) return false;
+        rejectOversizedPdf(next.byteLength);
         const snapshot = { bytes, values, notes, anchors, destinations, dirty: dirtyBefore };
+        const shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
+          values,
+          notes: remapNotes(notes, destinations),
+          remap: { anchors, destinations },
+        });
+        if (session !== sessionRef.current || !shown) return false;
         past.current = pushUndoSnapshot(past.current, snapshot);
-        setCanUndo(true);
-        let shown = false;
-        try {
-          shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
-            values,
-            notes: remapNotes(notes, destinations),
-            remap: { anchors, destinations },
-          });
-        } catch (error) {
-          if (session === sessionRef.current && past.current.at(-1) === snapshot) past.current.pop();
-          if (session === sessionRef.current) setCanUndo(past.current.length > 0);
-          throw error;
-        }
-        if (session !== sessionRef.current) return false;
-        if (!shown) {
-          if (past.current.at(-1) === snapshot) past.current.pop();
-          setCanUndo(past.current.length > 0);
-          return false;
-        }
+        setCanUndo(past.current.length > 0);
         setDirty(true);
         return true;
       } catch (error) {
@@ -694,6 +683,7 @@ export function Reader() {
   }, []);
 
   const closeDoc = useCallback(() => {
+    releasePrint();
     sessionRef.current += 1;
     dropEpoch.current += 1;
     setAnswerDrop(null);
@@ -1600,18 +1590,20 @@ function downloadBytes(bytes: Uint8Array, filename: string) {
 let printFrame: HTMLIFrameElement | null = null;
 let printUrl: string | null = null;
 
-function releasePrintUrl(url: string | null = printUrl) {
-  if (!url || printUrl !== url) return;
-  URL.revokeObjectURL(url);
-  printUrl = null;
-}
-
-function printPdf(bytes: Uint8Array) {
+function releasePrint() {
   if (printFrame) {
+    printFrame.onload = null;
     printFrame.remove();
     printFrame = null;
   }
-  releasePrintUrl();
+  if (printUrl) {
+    URL.revokeObjectURL(printUrl);
+    printUrl = null;
+  }
+}
+
+function printPdf(bytes: Uint8Array) {
+  releasePrint();
   const url = URL.createObjectURL(pdfBlob(bytes));
   printUrl = url;
   const frame = document.createElement("iframe");
@@ -1620,19 +1612,37 @@ function printPdf(bytes: Uint8Array) {
   frame.src = url;
   printFrame = frame;
   document.body.appendChild(frame);
-  const finish = () => {
-    frame.remove();
-    if (printFrame === frame) printFrame = null;
-    releasePrintUrl(url);
-  };
   frame.onload = () => {
     const win = frame.contentWindow;
     if (!win) {
-      window.open(url, "_blank", "noopener");
-      window.setTimeout(finish, 1500);
+      const popup = window.open(url, "_blank", "noopener");
+      frame.remove();
+      if (printFrame === frame) printFrame = null;
+      // Leave the blob URL until the popup closes, the next print, or the document closes.
+      popup?.addEventListener(
+        "pagehide",
+        () => {
+          if (printUrl === url) {
+            URL.revokeObjectURL(url);
+            printUrl = null;
+          }
+        },
+        { once: true },
+      );
       return;
     }
-    win.addEventListener("afterprint", finish, { once: true });
+    win.addEventListener(
+      "afterprint",
+      () => {
+        frame.remove();
+        if (printFrame === frame) printFrame = null;
+        if (printUrl === url) {
+          URL.revokeObjectURL(url);
+          printUrl = null;
+        }
+      },
+      { once: true },
+    );
     win.focus();
     win.print();
   };

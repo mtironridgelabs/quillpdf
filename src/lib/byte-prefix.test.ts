@@ -37,12 +37,17 @@ describe("prefixed pdf bytes", () => {
     assert.throws(() => unpackPrefixed(new Uint8Array([1, 0, 0])), /Couldn't read the PDF bytes/);
   });
 
+  it("refuses to copy a pdf that is already over the cap", () => {
+    assert.throws(() => packPrefixed({ filename: "a.pdf" }, Uint8Array.from([1, 2, 3]), 2), /256 MB/);
+  });
+
   it("sends save and locked-form bytes as a raw body", () => {
     const desktop = readFileSync(join(root, "src/lib/desktop.ts"), "utf8");
     assert.equal(desktop.includes("base64"), false);
     assert.equal(desktop.includes("bytesToBase64"), false);
     assert.match(desktop, /packPrefixed\(\{ filename: suggested \}, bytes\)/);
     assert.match(desktop, /invoke<ArrayBuffer>\("fill_locked_form", packed\)/);
-    assert.match(desktop, /invoke<ArrayBuffer>\("read_opened_pdf"\)/);
+    assert.match(desktop, /invoke<ArrayBuffer \| null>\("take_opened_pdf"\)/);
+    assert.equal(desktop.includes("read_opened_pdf"), false);
   });
 });

@@ -24,3 +24,8 @@ export async function readCappedPdfFile(
   if (bytes.byteLength > limit) throw new Error(PDF_TOO_LARGE);
   return bytes;
 }
+
+/** An edit or insert result that would replace the open document. */
+export function rejectOversizedPdf(byteLength: number, limit = MAX_PDF_BYTES): void {
+  if (byteLength > limit) throw new Error(PDF_TOO_LARGE);
+}

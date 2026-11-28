@@ -28,8 +28,6 @@ export function dismissDefaultAppsPrompt(): void {
   }
 }
 
-type OpenedPdf = { name: string; path: string };
-
 function invokeBytes(payload: ArrayBuffer | Uint8Array): Uint8Array {
   const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
   if (bytes.byteLength > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE);
@@ -57,17 +55,24 @@ export async function listenForOpenedPdfs(
       do {
         again = false;
         for (;;) {
-          let next: OpenedPdf | null;
           try {
-            next = await invoke<OpenedPdf | null>("take_opened_pdf");
-          } catch (error) {
-            onError(error);
-            break;
-          }
-          if (!next) break;
-          try {
-            const payload = await invoke<ArrayBuffer>("read_opened_pdf");
-            onOpen(next.name, invokeBytes(payload), next.path);
+            const payload = await invoke<ArrayBuffer | null>("take_opened_pdf");
+            if (!payload) break;
+            const unpacked = unpackPrefixed(payload);
+            const meta = unpacked.meta;
+            const name =
+              meta && typeof meta === "object" && "name" in meta
+                ? String((meta as { name?: unknown }).name ?? "")
+                : "";
+            const path =
+              meta && typeof meta === "object" && "path" in meta
+                ? String((meta as { path?: unknown }).path ?? "")
+                : "";
+            if (!name || !path) {
+              onError(new Error("Quill couldn't read this PDF."));
+              break;
+            }
+            onOpen(name, invokeBytes(unpacked.bytes), path);
           } catch (error) {
             onError(error);
             break;

@@ -1,3 +1,5 @@
+import { MAX_PDF_BYTES, PDF_TOO_LARGE } from "./pdf-limit.ts";
+
 /**
  * PDF plus a JSON header, shared with the Windows shell.
  * Layout: little-endian u32 JSON byte length, UTF-8 JSON, then the PDF bytes.
@@ -6,7 +8,8 @@
  */
 const META_CAP = 32 * 1024 * 1024;
 
-export function packPrefixed(meta: unknown, pdf: Uint8Array): Uint8Array {
+export function packPrefixed(meta: unknown, pdf: Uint8Array, limit = MAX_PDF_BYTES): Uint8Array {
+  if (pdf.byteLength > limit) throw new Error(PDF_TOO_LARGE);
   const json = new TextEncoder().encode(JSON.stringify(meta));
   if (json.length > META_CAP) throw new Error("Couldn't read the PDF bytes.");
   const out = new Uint8Array(4 + json.length + pdf.byteLength);
