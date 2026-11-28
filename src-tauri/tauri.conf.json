@@ -30,7 +30,8 @@
     "active": true,
     "targets": ["nsis"],
     "resources": {
-      "resources/pdfium.dll": "pdfium.dll"
+      "resources/pdfium.dll": "pdfium.dll",
+      "resources/THIRD_PARTY_NOTICES": "THIRD_PARTY_NOTICES"
     },
     "createUpdaterArtifacts": true,
     "publisher": "Mike Hixson",

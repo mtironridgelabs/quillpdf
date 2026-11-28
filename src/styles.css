@@ -394,6 +394,35 @@
   margin-top: 16px;
 }
 
+.q-licenses {
+  width: min(52rem, calc(100vw - 32px));
+  max-height: min(44rem, calc(100dvh - 32px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.q-licenses-body {
+  min-height: 0;
+  flex: 1;
+  margin-top: 12px;
+  overflow: auto;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-paper);
+  padding: 12px 14px;
+}
+
+.q-licenses-body pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--color-ink);
+}
+
 .q-field {
   height: 44px;
   width: 5rem;
@@ -663,7 +692,10 @@ body:has(.q-overlay) .q-fill {
   padding: 0;
   background: transparent;
   color: var(--color-ink);
-  font: 600 0.8em/1 Helvetica, Arial, sans-serif;
+  font:
+    600 0.8em/1 Helvetica,
+    Arial,
+    sans-serif;
 }
 
 .q-check[data-on="true"] {

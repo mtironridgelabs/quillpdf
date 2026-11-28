@@ -56,3 +56,9 @@ npm run typecheck
 Copyright (c) 2026 Mike Hixson. All rights reserved.
 
 This source is published so the installer can be downloaded. No license is granted to copy, modify, or redistribute it. See [COPYRIGHT](COPYRIGHT).
+
+## Third-party notices
+
+Quill includes other people's software. Those parts stay under their own licenses. The notices are in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES). The Windows installer copies that file next to Quill, and Licenses on the start screen shows it.
+
+Refresh the notices after a dependency change or a PDFium pin change with `node scripts/collect-notices.mjs`. The top of THIRD_PARTY_NOTICES says what that command reads.
