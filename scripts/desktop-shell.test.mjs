@@ -76,15 +76,22 @@ describe("desktop shell contract", () => {
     assert.equal(jobBlock.includes("contents: read"), false);
   });
 
-  it("ships PDFium 8165 beside the app so a locked form can be saved", () => {
+  it("ships the pinned PDFium DLL beside the app so a locked form can be saved", () => {
     assert.equal(conf.bundle.resources["resources/pdfium.dll"], "pdfium.dll");
     assert.match(cargo, /pdfium-render/);
     assert.match(cargo, /pdfium_8125/);
     assert.match(cargo, /thread_safe/);
+    const pin = JSON.parse(read("scripts/pdfium-pin.json"));
+    assert.match(pin.chromium, /^[0-9]{3,6}$/);
+    assert.match(pin.archiveSha256, /^[0-9a-f]{64}$/);
+    assert.match(pin.dllSha256, /^[0-9a-f]{64}$/);
+    assert.notEqual(pin.archiveSha256, pin.dllSha256);
     const fetchScript = read("scripts/fetch-pdfium.mjs");
-    assert.match(fetchScript, /const version = "8165"/);
-    assert.match(fetchScript, /chromium%2F\$\{version\}/);
-    assert.match(fetchScript, /pdfium-win-x64\.tgz/);
+    const pinModule = read("scripts/pdfium-pin.mjs");
+    assert.match(fetchScript, /pdfium-pin\.json/);
+    assert.match(pinModule, /chromium%2F\$\{checked\.chromium\}/);
+    assert.match(pinModule, /pdfium-win-x64\.tgz/);
+    assert.equal(fetchScript.includes("too small"), false);
     const rust = read("src-tauri/src/lib.rs");
     const fill = read("src-tauri/src/pdfium_fill.rs");
     const capability = read("src-tauri/capabilities/default.json");

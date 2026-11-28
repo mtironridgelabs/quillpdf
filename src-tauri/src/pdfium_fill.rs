@@ -96,7 +96,9 @@ unsafe fn fill_with(
     }
 
     let mut form_info = Box::pin(FPDF_FORMFILLINFO {
-        // Version 2 matches the pdfium_8125 bindings. Newer DLLs still honor it.
+        // Version 2 is the whole FPDF_FORMFILLINFO the pdfium_8125 bindings
+        // know. The pinned DLL is newer; its public header is still this
+        // struct. See scripts/fetch-pdfium.mjs.
         version: 2,
         Release: None,
         FFI_Invalidate: None,

@@ -37,7 +37,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
 
-      - name: Download PDFium
+      - name: Download PDFium and verify its SHA-256
         run: node scripts/fetch-pdfium.mjs
 
       - name: Build the NSIS installer and publish the release
