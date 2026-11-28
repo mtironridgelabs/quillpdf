@@ -24,9 +24,11 @@ struct LaunchQueue {
 }
 
 /// The open original, with a generation so a late note cannot overwrite a newer one.
+/// `saves` counts save dialogs that have already snapshotted `path`.
 struct OpenDocument {
     generation: u64,
     path: Option<PathBuf>,
+    saves: u32,
 }
 
 #[derive(serde::Serialize)]
@@ -122,13 +124,21 @@ fn note_open_pdf(
         return Ok(());
     }
     drop(open);
-    let remembered = remembered_open_file(path.as_deref())?;
+    // A failed resolve still replaces the previous file. Leaving the old path in place
+    // would protect a PDF that is no longer the one on screen.
+    let (remembered, failed) = match remembered_open_file(path.as_deref()) {
+        Ok(path) => (path, None),
+        Err(err) => (None, Some(err)),
+    };
     let mut open = queue
         .open
         .lock()
         .map_err(|_| "Quill couldn't remember the open PDF.".to_string())?;
-    remember_open(&mut open, generation, remembered);
-    Ok(())
+    remember_open(&mut open, generation, remembered, failed.is_some());
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// The page sends the bytes and a suggested name. It does not choose the write path.
@@ -142,6 +152,10 @@ async fn save_pdf_copy(
 ) -> Result<Option<String>, String> {
     let bytes = decode_pdf_bytes(&base64)?;
     let suggested = suggested_pdf_name(&filename);
+    // Taken before the dialog. Closing the document while the dialog is up must not
+    // change which file this save is protecting.
+    let open = begin_save(&app)?;
+    let _save = SaveInFlight(&app);
     // Async commands are not on the window thread, so the blocking dialog is the one that won't deadlock.
     let picked = app
         .dialog()
@@ -157,20 +171,44 @@ async fn save_pdf_copy(
         .into_path()
         .map_err(|_| "Choose a folder on this computer.".to_string())?;
     let destination = local_pdf_destination(&path)?;
-    let open = current_open_pdf(&app)?;
     commit_pdf_copy(open.as_deref(), &destination, &bytes)?;
     Ok(Some(destination.display().to_string()))
 }
 
-fn current_open_pdf(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+/// Holds the save count until the dialog and the write have both finished.
+struct SaveInFlight<'a>(&'a AppHandle);
+
+impl Drop for SaveInFlight<'_> {
+    fn drop(&mut self) {
+        end_save(self.0);
+    }
+}
+
+fn begin_save(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    with_open_document(app, |open| {
+        open.saves = open.saves.saturating_add(1);
+        open.path.clone()
+    })
+}
+
+fn end_save(app: &AppHandle) {
+    let _ = with_open_document(app, |open| {
+        open.saves = open.saves.saturating_sub(1);
+    });
+}
+
+fn with_open_document<T>(
+    app: &AppHandle,
+    update: impl FnOnce(&mut OpenDocument) -> T,
+) -> Result<T, String> {
     let queue = app
         .try_state::<LaunchQueue>()
         .ok_or_else(|| "Quill couldn't check the open PDF.".to_string())?;
-    let open = queue
+    let mut open = queue
         .open
         .lock()
         .map_err(|_| "Quill couldn't check the open PDF.".to_string())?;
-    Ok(open.path.clone())
+    Ok(update(&mut open))
 }
 
 fn remembered_open_file(path: Option<&str>) -> Result<Option<PathBuf>, String> {
@@ -190,11 +228,21 @@ fn remembered_open_file(path: Option<&str>) -> Result<Option<PathBuf>, String> {
     Ok(Some(canonical))
 }
 
-fn remember_open(open: &mut OpenDocument, generation: u64, path: Option<PathBuf>) {
+fn remember_open(
+    open: &mut OpenDocument,
+    generation: u64,
+    path: Option<PathBuf>,
+    clear_during_save: bool,
+) {
     if generation < open.generation {
         return;
     }
     open.generation = generation;
+    // A close while the save dialog is up must keep the file that save already snapshotted.
+    // A failed open still clears it: that PDF is no longer the one on screen.
+    if path.is_none() && open.saves > 0 && !clear_during_save {
+        return;
+    }
     open.path = path;
 }
 
@@ -204,15 +252,19 @@ fn commit_pdf_copy(open: Option<&Path>, destination: &Path, bytes: &[u8]) -> Res
 }
 
 /// Canonical paths, so `C:\Docs\a.pdf` and `C:\docs\A.PDF` are the same file.
+/// A missing destination is a new file. Any other failure to resolve a path refuses the save.
 fn refuse_open_original(open: Option<&Path>, destination: &Path) -> Result<(), String> {
     let Some(open) = open.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(());
     };
-    let Ok(open_canon) = open.canonicalize() else {
-        return Ok(());
+    let dest_canon = match destination.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(OPEN_ORIGINAL.to_string()),
     };
-    let Ok(dest_canon) = destination.canonicalize() else {
-        return Ok(());
+    let open_canon = match open.canonicalize() {
+        Ok(path) => path,
+        Err(_) => return Err(OPEN_ORIGINAL.to_string()),
     };
     if open_canon == dest_canon {
         Err(OPEN_ORIGINAL.to_string())
@@ -233,16 +285,24 @@ fn write_pdf_replacing(
     bytes: &[u8],
     replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    let (mut file, temp) = create_temp_pdf(destination).map_err(save_error)?;
-    let write_result = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
-    if let Err(err) = write_result {
+    let (file, mut temp) = create_temp_pdf(destination).map_err(save_error)?;
+    // `write_synced` owns the handle, so a panic or early return closes it before
+    // `temp` is dropped. Windows cannot delete a file that is still open.
+    if let Err(err) = write_synced(file, bytes) {
         return Err(save_error(err));
     }
-    replace(temp.path(), destination).map_err(save_error)?;
+    if let Err(err) = replace(temp.path(), destination) {
+        return Err(save_error(err));
+    }
+    temp.disarm();
     #[cfg(unix)]
     sync_parent_dir(destination);
     Ok(())
+}
+
+fn write_synced(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn save_error(err: io::Error) -> String {
@@ -251,17 +311,26 @@ fn save_error(err: io::Error) -> String {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct TempFile(PathBuf);
+struct TempFile {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl TempFile {
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for TempFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -279,7 +348,15 @@ fn create_temp_pdf(destination: &Path) -> io::Result<(fs::File, TempFile)> {
     for _ in 0..8 {
         let path = parent.join(temp_pdf_name());
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((file, TempFile(path))),
+            Ok(file) => {
+                return Ok((
+                    file,
+                    TempFile {
+                        path,
+                        armed: true,
+                    },
+                ))
+            }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last_error = Some(err),
             Err(err) => return Err(err),
         }
@@ -669,6 +746,7 @@ pub fn run() {
             open: Mutex::new(OpenDocument {
                 generation: 0,
                 path: None,
+                saves: 0,
             }),
         })
         .plugin(tauri_plugin_dialog::init())
@@ -823,7 +901,7 @@ mod tests {
         fs::write(&dest, b"%PDF-1.4\noriginal").expect("seed");
         let open = dest.canonicalize().expect("canonical");
         let other_spelling = dir.path().join(".").join("open.pdf");
-        let err = commit_pdf_copy(Some(&other_spelling), &dest, b"%PDF-1.4\nchanged")
+        let err = commit_pdf_copy(Some(&open), &other_spelling, b"%PDF-1.4\nchanged")
             .expect_err("open file");
         assert!(err.contains("won't overwrite"));
         assert!(err.contains("open"));
@@ -840,7 +918,7 @@ mod tests {
             let alias = dir.path().join("alias");
             std::os::unix::fs::symlink(dir.path(), &alias).expect("alias");
             let via_alias = alias.join("open.pdf");
-            let err = commit_pdf_copy(Some(&via_alias), &open, b"%PDF-1.4\nnope")
+            let err = commit_pdf_copy(Some(&open), &via_alias, b"%PDF-1.4\nnope")
                 .expect_err("alias spelling");
             assert!(err.contains("won't overwrite"));
             assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
@@ -850,10 +928,31 @@ mod tests {
         {
             let upper = dir.path().join("OPEN.PDF");
             let err =
-                commit_pdf_copy(Some(&upper), &dest, b"%PDF-1.4\nnope").expect_err("case spelling");
+                commit_pdf_copy(Some(&open), &upper, b"%PDF-1.4\nnope").expect_err("case spelling");
             assert!(err.contains("won't overwrite"));
             assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
         }
+    }
+
+    #[test]
+    fn refuses_when_the_save_path_cannot_be_checked() {
+        let dir = ScratchDir::new("save-deny");
+        let dest = dir.path().join("open.pdf");
+        fs::write(&dest, b"%PDF-1.4\noriginal").expect("seed");
+        let open = dest.canonicalize().expect("canonical");
+        // A path through the file itself cannot be canonicalized, and it is not "missing".
+        let blocked = dest.join("nested.pdf");
+        let probe = blocked.canonicalize().expect_err("not a directory");
+        assert_ne!(probe.kind(), io::ErrorKind::NotFound);
+        let err = commit_pdf_copy(Some(&open), &blocked, b"%PDF-1.4\nchanged")
+            .expect_err("fail closed");
+        assert!(err.contains("won't overwrite"));
+        assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
+        assert!(quill_temps(dir.path()).is_empty());
+
+        let fresh = dir.path().join("fresh.pdf");
+        commit_pdf_copy(Some(&open), &fresh, b"%PDF-1.4\nfresh").expect("new file");
+        assert_eq!(fs::read(&fresh).expect("fresh"), b"%PDF-1.4\nfresh");
     }
 
     #[test]
@@ -861,13 +960,48 @@ mod tests {
         let mut open = OpenDocument {
             generation: 0,
             path: None,
+            saves: 0,
         };
         let first = PathBuf::from("/tmp/a.pdf");
         let second = PathBuf::from("/tmp/b.pdf");
-        remember_open(&mut open, 2, Some(second.clone()));
-        remember_open(&mut open, 1, Some(first));
+        remember_open(&mut open, 2, Some(second.clone()), false);
+        remember_open(&mut open, 1, Some(first), false);
         assert_eq!(open.path.as_deref(), Some(second.as_path()));
-        remember_open(&mut open, 3, None);
+        remember_open(&mut open, 3, None, false);
+        assert_eq!(open.path, None);
+    }
+
+    #[test]
+    fn a_failed_open_note_clears_the_previous_file() {
+        let mut open = OpenDocument {
+            generation: 1,
+            path: Some(PathBuf::from("/tmp/old.pdf")),
+            saves: 0,
+        };
+        remember_open(&mut open, 2, None, true);
+        assert_eq!(open.path, None);
+        assert_eq!(open.generation, 2);
+        remember_open(&mut open, 4, Some(PathBuf::from("/tmp/new.pdf")), false);
+        remember_open(&mut open, 3, None, true);
+        assert_eq!(
+            open.path.as_deref(),
+            Some(Path::new("/tmp/new.pdf"))
+        );
+    }
+
+    #[test]
+    fn a_close_during_save_keeps_the_open_file() {
+        let kept = PathBuf::from("/tmp/open.pdf");
+        let mut open = OpenDocument {
+            generation: 1,
+            path: Some(kept.clone()),
+            saves: 1,
+        };
+        remember_open(&mut open, 2, None, false);
+        assert_eq!(open.path.as_deref(), Some(kept.as_path()));
+        assert_eq!(open.generation, 2);
+        open.saves = 0;
+        remember_open(&mut open, 3, None, false);
         assert_eq!(open.path, None);
     }
 

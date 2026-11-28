@@ -109,7 +109,13 @@ export async function destroyWindow(): Promise<void> {
 export async function noteOpenPdf(path: string | null, generation: number): Promise<void> {
   if (!desktopShell) return;
   const { invoke } = await import("@tauri-apps/api/core");
-  await invoke("note_open_pdf", { path, generation });
+  try {
+    await invoke("note_open_pdf", { path, generation });
+  } catch (error) {
+    throw new Error(
+      invokeMessage(error, "Quill couldn't protect the original PDF from being overwritten."),
+    );
+  }
 }
 
 /**
@@ -130,12 +136,13 @@ export async function savePdfWithDialog(
       base64: bytesToBase64(bytes),
     });
   } catch (error) {
-    throw new Error(saveFailureMessage(error));
+    throw new Error(
+      invokeMessage(error, "Couldn't save the PDF. The file you chose was not changed."),
+    );
   }
 }
 
-function saveFailureMessage(error: unknown): string {
-  const fallback = "Couldn't save the PDF. The file you chose was not changed.";
+function invokeMessage(error: unknown, fallback: string): string {
   if (typeof error === "string" && error.trim()) return error.trim();
   if (error instanceof Error && error.message.trim()) return error.message.trim();
   if (error && typeof error === "object" && "message" in error) {

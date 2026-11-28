@@ -278,11 +278,7 @@ export function Reader() {
           try {
             await rememberOpen(sourcePath);
           } catch (error) {
-            toast.error(
-              error instanceof Error && error.message
-                ? error.message
-                : "Quill couldn't protect the original PDF from being overwritten.",
-            );
+            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
           }
         }
       } catch (error) {
@@ -600,7 +596,14 @@ export function Reader() {
         setCanUndo(false);
         setDirty(false);
         setPageLock(false);
-        await show(savedName, released, pageRef.current);
+        const shown = await show(savedName, released, pageRef.current);
+        if (shown) {
+          try {
+            await rememberOpen(path);
+          } catch (error) {
+            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+          }
+        }
         if (lockedRef.current) {
           toast.error("Quill saved the copy, but the lock is still on it.");
           return;
@@ -617,7 +620,7 @@ export function Reader() {
         setBusy(false);
       }
     },
-    [show],
+    [rememberOpen, show],
   );
 
   const onZoom = useCallback((factor: number) => {
@@ -694,11 +697,11 @@ export function Reader() {
     setLeaving(false);
     setPageLock(false);
     void previous?.destroy();
-    void rememberOpen(null);
+    if (!busyRef.current) void rememberOpen(null);
   }, [rememberOpen]);
 
   const requestClose = useCallback(() => {
-    if (!doc) return;
+    if (!doc || busyRef.current) return;
     if (dirty) {
       leaveIntent.current = "document";
       setLeaveKind("document");
@@ -711,6 +714,13 @@ export function Reader() {
 
   const finishLeave = useCallback(
     (action: "keep" | "discard" | "save") => {
+      if (busyRef.current) {
+        if (action === "keep") {
+          leavingRef.current = false;
+          setLeaving(false);
+        }
+        return;
+      }
       const intent = leaveIntent.current;
       if (action === "keep") {
         leavingRef.current = false;
@@ -799,6 +809,10 @@ export function Reader() {
       .then(({ getCurrentWindow }) =>
         getCurrentWindow().onCloseRequested((event) => {
           if (allowClose.current) return;
+          if (busyRef.current) {
+            event.preventDefault();
+            return;
+          }
           if (!dirtyRef.current && !leavingRef.current) return;
           event.preventDefault();
           if (leavingRef.current) return;
@@ -1033,7 +1047,7 @@ export function Reader() {
         <header className="q-bar">
           <div className="q-brand">
             {doc ? (
-              <button type="button" className="q-brand-hit" onClick={requestClose} aria-label="Close this PDF">
+              <button type="button" className="q-brand-hit" onClick={requestClose} aria-label="Close this PDF" disabled={busy}>
                 <img className="q-logo" src={appUrl("/quill-logo.png")} alt="" />
               </button>
             ) : (
