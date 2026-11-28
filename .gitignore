@@ -6,6 +6,7 @@ dist
 src-tauri/target
 src-tauri/gen
 src-tauri/resources/*.dll
+src-tauri/resources/*.partial
 src-tauri/resources/*.so
 src-tauri/resources/*.dylib
 *.key
