@@ -35,6 +35,19 @@ import {
 } from "@/lib/pdf-ops";
 import { pageMove } from "@/lib/page-move";
 import { NOTE_HEIGHT, NOTE_SIZE, NOTE_WIDTH, type StampNote } from "@/lib/pdf-fill";
+import {
+  destinationsFor,
+  dirtyAfterPageUndo,
+  isPageUndo,
+  pagesLosingAnswers,
+  remapAnswers,
+  remapNotes,
+  restoreAnswers,
+  restoreNotes,
+  type FieldAnchor,
+  type PageChange,
+  type PageDestinations,
+} from "@/lib/page-answers";
 import { fieldsFromValues } from "@/lib/raster-fill";
 import { buildSavedCopy } from "@/lib/save-copy";
 import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
@@ -54,8 +67,42 @@ import {
 
 type Doc = { name: string; pdf: PDFDocumentProxy };
 type Pending = { name: string; bytes: Uint8Array };
+type HeldNote = StampNote & { id: string };
+type PageSnapshot = {
+  bytes: Uint8Array;
+  values: Record<string, string>;
+  notes: HeldNote[];
+  anchors: FieldAnchor[];
+  destinations: PageDestinations;
+  dirty: boolean;
+};
+type AnswerCarry = {
+  values: Record<string, string>;
+  notes: HeldNote[];
+  remap?: { anchors: FieldAnchor[]; destinations: PageDestinations };
+};
+type AnswerDrop = { pages: number[]; indices: number[]; atPage: number };
 
 const icon = { size: 18, strokeWidth: 1.75 } as const;
+
+async function fieldAnchors(pdf: PDFDocumentProxy): Promise<FieldAnchor[]> {
+  const anchors: FieldAnchor[] = [];
+  for (let page = 1; page <= pdf.numPages; page++) {
+    const sheet = await pdf.getPage(page);
+    const annots = await sheet.getAnnotations();
+    for (const annot of annots) {
+      if (annot.subtype !== "Widget" || !annot.rect) continue;
+      const rect = annot.rect as number[];
+      anchors.push({
+        id: String(annot.id ?? ""),
+        name: typeof annot.fieldName === "string" ? annot.fieldName : "",
+        page,
+        rect: [rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0] as [number, number, number, number],
+      });
+    }
+  }
+  return anchors;
+}
 
 const PENS = [
   { id: "red", label: "Red", color: "#D7263D", width: 3.5, alpha: 1, highlighter: false },
@@ -71,7 +118,7 @@ export function Reader() {
   const nameRef = useRef("document.pdf");
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
   const genRef = useRef(0);
-  const past = useRef<Uint8Array[]>([]);
+  const past = useRef<PageSnapshot[]>([]);
   const pageRef = useRef(1);
   const anchor = useRef(0);
   const busyRef = useRef(false);
@@ -121,7 +168,8 @@ export function Reader() {
   const [placing, setPlacing] = useState(false);
   const [focusNote, setFocusNote] = useState("");
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
-  const [notes, setNotes] = useState<Array<StampNote & { id: string }>>([]);
+  const [notes, setNotes] = useState<HeldNote[]>([]);
+  const [answerDrop, setAnswerDrop] = useState<AnswerDrop | null>(null);
 
   pageRef.current = page;
   presentingRef.current = presenting;
@@ -136,12 +184,12 @@ export function Reader() {
     setScrollRequest((value) => value + 1);
   }, []);
 
-  const show = useCallback(async (name: string, bytes: Uint8Array, atPage: number) => {
+  const show = useCallback(async (name: string, bytes: Uint8Array, atPage: number, carry?: AnswerCarry) => {
     const generation = ++genRef.current;
     const pdf = await openPdfDocument(bytes);
     if (generation !== genRef.current) {
       await pdf.destroy();
-      return;
+      return false;
     }
     let fields = false;
     let ownerLocked = false;
@@ -158,7 +206,21 @@ export function Reader() {
     }
     if (generation !== genRef.current) {
       await pdf.destroy();
-      return;
+      return false;
+    }
+    let carriedValues: Record<string, string> = {};
+    let carriedNotes: HeldNote[] = [];
+    if (carry?.remap) {
+      const after = await fieldAnchors(pdf);
+      if (generation !== genRef.current) {
+        await pdf.destroy();
+        return false;
+      }
+      carriedValues = remapAnswers(carry.remap.anchors, after, carry.values, carry.remap.destinations);
+      carriedNotes = carry.notes;
+    } else if (carry) {
+      carriedValues = carry.values;
+      carriedNotes = carry.notes;
     }
     const previous = pdfRef.current;
     pdfRef.current = pdf;
@@ -168,15 +230,18 @@ export function Reader() {
     lockedRef.current = ownerLocked;
     setLocked(ownerLocked);
     setFillable(fields);
-    setFieldValues({});
-    setNotes([]);
-    setFilling(false);
-    setPlacing(false);
+    setFieldValues(carriedValues);
+    setNotes(carriedNotes);
+    if (!carry) {
+      setFilling(false);
+      setPlacing(false);
+    }
     const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
     setPage(clamped);
     setSelected([]);
     setScrollRequest((value) => value + 1);
     await previous?.destroy();
+    return true;
   }, []);
 
   const loadBytes = useCallback(
@@ -224,21 +289,45 @@ export function Reader() {
   );
 
   const edit = useCallback(
-    async (run: (bytes: Uint8Array) => Promise<Uint8Array>, atPage?: number) => {
+    async (run: (bytes: Uint8Array) => Promise<Uint8Array>, atPage: number | undefined, change: PageChange) => {
       const bytes = bytesRef.current;
-      if (!bytes || busyRef.current) return false;
+      const pdf = pdfRef.current;
+      if (!bytes || !pdf || busyRef.current) return false;
       if (lockedRef.current) {
         setPageLock(true);
         return false;
       }
+      setAnswerDrop(null);
       busyRef.current = true;
       setBusy(true);
+      const dirtyBefore = dirtyRef.current;
       try {
+        const anchors = await fieldAnchors(pdf);
+        const destinations = destinationsFor(pdf.numPages, change);
+        const values = { ...fieldValuesRef.current };
+        const notes = notesRef.current.map((note) => ({ ...note }));
         const next = await run(bytes);
-        past.current = [...past.current, bytes].slice(-8);
+        const snapshot = { bytes, values, notes, anchors, destinations, dirty: dirtyBefore };
+        past.current = [...past.current, snapshot].slice(-8);
         setCanUndo(true);
+        let shown = false;
+        try {
+          shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
+            values,
+            notes: remapNotes(notes, destinations),
+            remap: { anchors, destinations },
+          });
+        } catch (error) {
+          if (past.current.at(-1) === snapshot) past.current.pop();
+          setCanUndo(past.current.length > 0);
+          throw error;
+        }
+        if (!shown) {
+          if (past.current.at(-1) === snapshot) past.current.pop();
+          setCanUndo(past.current.length > 0);
+          return false;
+        }
         setDirty(true);
-        await show(nameRef.current, next, atPage ?? pageRef.current);
         return true;
       } catch (error) {
         toast.error(error instanceof Error ? error.message : "That change didn't apply.");
@@ -255,17 +344,68 @@ export function Reader() {
     return selected.length ? [...selected].sort((a, b) => a - b) : [pageRef.current - 1];
   }, [selected]);
 
+  const requestRemove = useCallback(async () => {
+    const pdf = pdfRef.current;
+    if (!pdf || busyRef.current) return;
+    if (lockedRef.current) {
+      setPageLock(true);
+      return;
+    }
+    const generation = genRef.current;
+    const indices = chosen();
+    const removedBefore = indices.filter((index) => index < pageRef.current - 1).length;
+    const atPage = pageRef.current - removedBefore;
+    if (new Set(indices).size >= pdf.numPages) {
+      void edit((bytes) => removePages(bytes, indices), atPage, { kind: "remove", indices });
+      return;
+    }
+    let losing: number[] = [];
+    try {
+      const anchors = await fieldAnchors(pdf);
+      if (generation !== genRef.current || busyRef.current || pdfRef.current !== pdf) return;
+      losing = pagesLosingAnswers(indices, anchors, fieldValuesRef.current, notesRef.current);
+    } catch {
+      if (generation !== genRef.current || busyRef.current || pdfRef.current !== pdf) return;
+      losing = [];
+    }
+    if (losing.length > 0) {
+      setAnswerDrop({ pages: losing, indices, atPage });
+      return;
+    }
+    void edit((bytes) => removePages(bytes, indices), atPage, { kind: "remove", indices });
+  }, [chosen, edit]);
+
   const undo = useCallback(async () => {
     if (busyRef.current) return;
-    const previous = past.current.pop();
+    const entry = past.current.pop();
     setCanUndo(past.current.length > 0);
-    if (!previous) return;
+    if (!entry) return;
+    setAnswerDrop(null);
+    const pdf = pdfRef.current;
     busyRef.current = true;
-    setDirty(past.current.length > 0);
     setBusy(true);
     try {
-      await show(nameRef.current, previous, pageRef.current);
+      const currentCount = pdf?.numPages ?? 0;
+      const currentAnchors = pdf ? await fieldAnchors(pdf) : [];
+      const values = restoreAnswers(
+        entry.values,
+        entry.anchors,
+        fieldValuesRef.current,
+        currentAnchors,
+        entry.destinations,
+        currentCount,
+      );
+      const notes = restoreNotes(notesRef.current, entry.notes, entry.destinations, currentCount);
+      const shown = await show(nameRef.current, entry.bytes, pageRef.current, { values, notes });
+      if (!shown) {
+        if (!past.current.includes(entry)) past.current.push(entry);
+        setCanUndo(true);
+        return;
+      }
+      setDirty(dirtyAfterPageUndo(values, entry.values, notes, entry.notes, entry.dirty, past.current.length > 0));
     } catch (error) {
+      past.current.push(entry);
+      setCanUndo(true);
       toast.error(error instanceof Error ? error.message : "Couldn't undo that.");
     } finally {
       busyRef.current = false;
@@ -725,7 +865,7 @@ export function Reader() {
         saveCopy();
         return;
       }
-      if (meta && event.key.toLowerCase() === "z") {
+      if (isPageUndo(event.key, meta, typing)) {
         event.preventDefault();
         void undo();
         return;
@@ -738,9 +878,9 @@ export function Reader() {
         setMode("fit-width");
         setZoom(1);
       } else if (event.key === "r" && event.shiftKey) {
-        void edit((bytes) => rotatePages(bytes, chosen(), -90));
+        void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, { kind: "rotate" });
       } else if (event.key === "r") {
-        void edit((bytes) => rotatePages(bytes, chosen(), 90));
+        void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, { kind: "rotate" });
       } else if (event.key === "ArrowRight" || event.key === "PageDown") {
         if (mode === "fit-page") goTo(Math.min(numPages, pageRef.current + 1));
       } else if (event.key === "ArrowLeft" || event.key === "PageUp") {
@@ -887,11 +1027,7 @@ export function Reader() {
                     disabled={busy || numPages < 2}
                     title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Remove selected pages"}
                     aria-label="Remove selected pages"
-                    onClick={() => {
-                      const indices = chosen();
-                      const removedBefore = indices.filter((index) => index < pageRef.current - 1).length;
-                      void edit((bytes) => removePages(bytes, indices), pageRef.current - removedBefore);
-                    }}
+                    onClick={() => void requestRemove()}
                   >
                     <Trash2 {...icon} />
                   </button>
@@ -903,7 +1039,7 @@ export function Reader() {
                     disabled={busy}
                     title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate left"}
                     aria-label="Rotate left"
-                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), -90))}
+                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, { kind: "rotate" })}
                   >
                     <RotateCcw {...icon} />
                   </button>
@@ -913,7 +1049,7 @@ export function Reader() {
                     disabled={busy}
                     title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate right"}
                     aria-label="Rotate right"
-                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), 90))}
+                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, { kind: "rotate" })}
                   >
                     <RotateCw {...icon} />
                   </button>
@@ -1060,7 +1196,11 @@ export function Reader() {
               onReorder={(moving, insertAt) => {
                 const plan = pageMove(numPages, moving, insertAt);
                 if (!plan) return;
-                void edit((bytes) => movePages(bytes, plan.indices, plan.dest), plan.dest + 1);
+                void edit((bytes) => movePages(bytes, plan.indices, plan.dest), plan.dest + 1, {
+                  kind: "move",
+                  indices: plan.indices,
+                  dest: plan.dest,
+                });
               }}
             />
           )}
@@ -1143,7 +1283,11 @@ export function Reader() {
         busy={busy}
         onClose={() => setInsertOpen(false)}
         onInsert={(bytes, indices, beforeIndex) => {
-          void edit((current) => insertPages(current, bytes, indices, beforeIndex), beforeIndex + 1).then((ok) => {
+          void edit((current) => insertPages(current, bytes, indices, beforeIndex), beforeIndex + 1, {
+            kind: "insert",
+            beforeIndex,
+            count: indices.length,
+          }).then((ok) => {
             if (ok) {
               toast.success(`Inserted ${indices.length} ${indices.length === 1 ? "page" : "pages"}.`);
               setInsertOpen(false);
@@ -1226,6 +1370,41 @@ export function Reader() {
               </button>
               <button type="button" className="q-btn primary" onClick={() => finishDefaultApps(true)}>
                 Open default app settings
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+      <Dialog.Root open={answerDrop !== null} onOpenChange={(next) => !next && setAnswerDrop(null)}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="q-overlay" />
+          <Dialog.Content className="q-dialog">
+            <Dialog.Title asChild>
+              <h2>{answerDrop && answerDrop.pages.length > 1 ? "Remove pages that have answers?" : "Remove a page that has answers?"}</h2>
+            </Dialog.Title>
+            <Dialog.Description>
+              {answerDrop
+                ? answerDrop.pages.length > 1
+                  ? `Pages ${pageListLabel(answerDrop.pages)} have form answers or text boxes that are not in a saved copy. Removing the selected pages drops those answers. Undo puts the pages and the answers back.`
+                  : `Page ${pageListLabel(answerDrop.pages)} has form answers or text boxes that are not in a saved copy. Removing the page drops those answers. Undo puts the page and the answers back.`
+                : ""}
+            </Dialog.Description>
+            <div className="q-dialog-actions">
+              <button type="button" className="q-btn" onClick={() => setAnswerDrop(null)}>
+                {answerDrop && answerDrop.pages.length > 1 ? "Keep the pages" : "Keep the page"}
+              </button>
+              <button
+                type="button"
+                className="q-btn"
+                data-on="true"
+                onClick={() => {
+                  const drop = answerDrop;
+                  setAnswerDrop(null);
+                  if (!drop) return;
+                  void edit((bytes) => removePages(bytes, drop.indices), drop.atPage, { kind: "remove", indices: drop.indices });
+                }}
+              >
+                {answerDrop && answerDrop.pages.length > 1 ? "Remove the pages" : "Remove the page"}
               </button>
             </div>
           </Dialog.Content>
