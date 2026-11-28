@@ -46,6 +46,17 @@ describe("locked form save", () => {
     assert.match(savedCopyMessage("picture-notes"), /cannot be edited later/);
     assert.match(savedCopyMessage("picture-failed", "Quill couldn't find its PDF library."), /PDF library/);
     assert.match(savedCopyMessage("picture-failed", "Quill couldn't find its PDF library."), /cannot be edited later/);
+    const partial = savedCopyMessage("fields", undefined, {
+      fields: [
+        { name: "City", status: "written" },
+        { name: "Plan", status: "skipped", detail: "that choice isn't on the form" },
+        { name: "Notes", status: "changed", detail: "couldn't draw these characters: 東京" },
+      ],
+    });
+    assert.match(partial, /Saved a copy/);
+    assert.match(partial, /Some answers were not written: Plan \(that choice isn't on the form\)/);
+    assert.match(partial, /Some answers were changed: Notes \(couldn't draw these characters: 東京\)/);
+    assert.equal(partial.includes("City"), false);
     assert.equal(releasedCopyName("Contract.pdf", false), "Contract (unlocked).pdf");
     assert.equal(releasedCopyName("Contract.PDF", true), "Contract (flattened).pdf");
     assert.equal(releasedCopyName("notes", false), "notes (unlocked).pdf");

@@ -1,3 +1,5 @@
+import { partialFillClause, type FillReport } from "./fill-report.ts";
+
 /** An owner lock (or any encryption pdf.js could still open). pdf-lib cannot rewrite these. */
 export function isOwnerLocked(permissions: number[] | null): boolean {
   return permissions != null;
@@ -56,21 +58,30 @@ export function releasedCopyName(name: string, flatten: boolean): string {
   return `${stem} (${flatten ? "flattened" : "unlocked"}).pdf`;
 }
 
-export function savedCopyMessage(notice: SaveNotice, detail?: string): string {
+export function savedCopyMessage(notice: SaveNotice, detail?: string, report?: FillReport): string {
+  let message: string;
   switch (notice) {
     case "fields":
-      return "Saved a copy.";
+      message = "Saved a copy.";
+      break;
     case "locked-fields":
-      return "Saved a copy. The fields stay editable.";
+      message = "Saved a copy. The fields stay editable.";
+      break;
     case "locked-fields-notes":
-      return "Saved a copy. The fields stay editable. The text boxes were left out, because this PDF is locked.";
+      message = "Saved a copy. The fields stay editable. The text boxes were left out, because this PDF is locked.";
+      break;
     case "picture-browser":
-      return "Saved a picture. This browser can't keep a locked form editable. The Windows app can.";
+      message = "Saved a picture. This browser can't keep a locked form editable. The Windows app can.";
+      break;
     case "picture-notes":
-      return "Saved a picture. It shows the text boxes, but this copy cannot be edited later.";
+      message = "Saved a picture. It shows the text boxes, but this copy cannot be edited later.";
+      break;
     case "picture-failed": {
       const reason = detail?.trim().replace(/\.$/, "") || "Quill couldn't keep the fields";
-      return `Saved a picture. ${reason}. This copy cannot be edited later.`;
+      message = `Saved a picture. ${reason}. This copy cannot be edited later.`;
+      break;
     }
   }
+  const partial = partialFillClause(report);
+  return partial ? `${message} ${partial}` : message;
 }

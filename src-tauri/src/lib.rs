@@ -342,12 +342,18 @@ struct LockedField {
     value: String,
 }
 
+#[derive(serde::Serialize)]
+struct FilledPdf {
+    base64: String,
+    fields: Vec<pdfium_fill::FieldReport>,
+}
+
 #[tauri::command]
 fn fill_locked_form(
     app: AppHandle,
     base64: String,
     fields: Vec<LockedField>,
-) -> Result<String, String> {
+) -> Result<FilledPdf, String> {
     let bytes = decode_pdf_bytes(&base64)?;
     let library = pdfium_library(&app)?;
     let writes: Vec<pdfium_fill::FieldWrite> = fields
@@ -359,7 +365,10 @@ fn fill_locked_form(
         })
         .collect();
     let saved = pdfium_fill::fill_locked_form(&library, &bytes, &writes)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(saved))
+    Ok(FilledPdf {
+        base64: base64::engine::general_purpose::STANDARD.encode(saved.bytes),
+        fields: saved.fields,
+    })
 }
 
 #[tauri::command]
@@ -368,7 +377,7 @@ fn release_locked_form(
     base64: String,
     fields: Vec<LockedField>,
     flatten: bool,
-) -> Result<String, String> {
+) -> Result<FilledPdf, String> {
     let bytes = decode_pdf_bytes(&base64)?;
     let library = pdfium_library(&app)?;
     let writes: Vec<pdfium_fill::FieldWrite> = fields
@@ -380,7 +389,10 @@ fn release_locked_form(
         })
         .collect();
     let saved = pdfium_fill::release_locked_form(&library, &bytes, &writes, flatten)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(saved))
+    Ok(FilledPdf {
+        base64: base64::engine::general_purpose::STANDARD.encode(saved.bytes),
+        fields: saved.fields,
+    })
 }
 
 fn pdfium_library(app: &AppHandle) -> Result<PathBuf, String> {
@@ -458,8 +470,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_encoded_len, decode_pdf_bytes, is_network_or_device_path, local_pdf_destination,
-        max_base64_chars, pdf_from_arg, suggested_pdf_name, MAX_PDF_BYTES,
+        check_encoded_len, decode_pdf_bytes, is_network_or_device_path, is_reserved_windows_name,
+        local_pdf_destination, max_base64_chars, pdf_from_arg, suggested_pdf_name, MAX_PDF_BYTES,
     };
     use base64::Engine;
     use std::path::Path;
@@ -493,6 +505,23 @@ mod tests {
         assert_eq!(suggested_pdf_name("report.PDF"), "report.PDF");
         assert_eq!(suggested_pdf_name(""), "document.pdf");
         assert_eq!(suggested_pdf_name("nul"), "document-nul.pdf");
+        assert_eq!(suggested_pdf_name("con.pdf"), "document-con.pdf");
+        assert_eq!(suggested_pdf_name("con.backup.pdf"), "con.backup.pdf");
+        assert_eq!(suggested_pdf_name("con.backup"), "con.backup.pdf");
+    }
+
+    #[test]
+    fn reserved_windows_names_use_the_last_extension() {
+        assert!(is_reserved_windows_name("con.pdf"));
+        assert!(is_reserved_windows_name("CON.PDF"));
+        assert!(is_reserved_windows_name("aux.pdf"));
+        assert!(is_reserved_windows_name("com1.pdf"));
+        assert!(is_reserved_windows_name("lpt1.pdf"));
+        assert!(!is_reserved_windows_name("con.backup.pdf"));
+        assert!(!is_reserved_windows_name("con.backup.PDF"));
+        assert!(!is_reserved_windows_name("file.con.pdf"));
+        assert!(!is_reserved_windows_name("document.pdf"));
+        assert!(is_reserved_windows_name("nul"));
     }
 
     #[test]
@@ -528,6 +557,12 @@ mod tests {
         assert!(local_pdf_destination(&folder.join("..").join("a.pdf")).is_err());
         assert!(local_pdf_destination(&folder.join("notes.txt")).is_err());
         assert!(local_pdf_destination(&folder.join("nul.pdf")).is_err());
+        assert!(local_pdf_destination(&folder.join("con.pdf")).is_err());
+        let backup = local_pdf_destination(&folder.join("con.backup.pdf")).expect("not reserved");
+        assert_eq!(
+            backup.file_name().and_then(|name| name.to_str()),
+            Some("con.backup.pdf")
+        );
     }
 
     #[cfg(unix)]

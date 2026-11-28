@@ -50,8 +50,9 @@ import {
   type PageChange,
   type PageDestinations,
 } from "@/lib/page-answers";
+import { hasPartialFill, partialFillClause } from "@/lib/fill-report";
 import { fieldsFromValues } from "@/lib/raster-fill";
-import { buildSavedCopy } from "@/lib/save-copy";
+import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
 import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
 import { openPdfDocument } from "@/lib/pdfjs-client";
 import {
@@ -86,6 +87,12 @@ type AnswerCarry = {
 type AnswerDrop = { pages: number[]; indices: number[]; atPage: number; epoch: number };
 
 const icon = { size: 18, strokeWidth: 1.75 } as const;
+
+function announceSave(saved: SavedCopy) {
+  const message = savedCopyMessage(saved.notice, saved.detail, saved.report);
+  if (hasPartialFill(saved.report) || saved.notice === "picture-failed") toast.warning(message);
+  else toast.success(message);
+}
 
 async function fieldAnchors(pdf: PDFDocumentProxy): Promise<FieldAnchor[]> {
   const anchors: FieldAnchor[] = [];
@@ -470,7 +477,7 @@ export function Reader() {
       setCanUndo(false);
       if (saved.bytes !== bytes) await show(nameRef.current, saved.bytes, pageRef.current);
       setDirty(false);
-      toast.success(savedCopyMessage(saved.notice, saved.detail));
+      announceSave(saved);
       return true;
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Couldn't save a copy.");
@@ -575,23 +582,24 @@ export function Reader() {
           flatten,
         );
         const suggested = releasedCopyName(nameRef.current, flatten);
-        const path = await savePdfWithDialog(released, suggested);
+        const path = await savePdfWithDialog(released.bytes, suggested);
         if (!path) return;
         const savedName = path.split(/[/\\]/).pop() || suggested;
         past.current = [];
         setCanUndo(false);
         setDirty(false);
         setPageLock(false);
-        await show(savedName, released, pageRef.current);
+        await show(savedName, released.bytes, pageRef.current);
         if (lockedRef.current) {
           toast.error("Quill saved the copy, but the lock is still on it.");
           return;
         }
-        toast.success(
-          flatten
-            ? "Saved a flattened copy. The form is gone, and you can change the pages now."
-            : "Saved an unlocked copy. The fields stay fillable, and you can change the pages now.",
-        );
+        const base = flatten
+          ? "Saved a flattened copy. The form is gone, and you can change the pages now."
+          : "Saved an unlocked copy. The fields stay fillable, and you can change the pages now.";
+        const partial = partialFillClause(released.report);
+        if (partial) toast.warning(`${base} ${partial}`);
+        else toast.success(base);
       } catch (error) {
         toast.error(error instanceof Error ? error.message : "Quill couldn't save that copy.");
       } finally {
