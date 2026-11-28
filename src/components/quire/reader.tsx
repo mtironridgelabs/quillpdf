@@ -51,6 +51,9 @@ import {
   type PageDestinations,
 } from "@/lib/page-answers";
 import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
+import { invokeMessage } from "@/lib/invoke-message";
+import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile } from "@/lib/pdf-limit";
+import { pushUndoSnapshot } from "@/lib/undo-stack";
 import { fieldsFromValues } from "@/lib/raster-fill";
 import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
 import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
@@ -315,8 +318,12 @@ export function Reader() {
         toast.error("Choose a PDF.");
         return;
       }
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      requestOpen(file.name, bytes, null);
+      try {
+        const bytes = await readCappedPdfFile(file);
+        requestOpen(file.name, bytes, null);
+      } catch (error) {
+        toast.error(invokeMessage(error, "Quill couldn't open that PDF."));
+      }
     },
     [requestOpen],
   );
@@ -343,7 +350,7 @@ export function Reader() {
         const next = await run(bytes);
         if (session !== sessionRef.current) return false;
         const snapshot = { bytes, values, notes, anchors, destinations, dirty: dirtyBefore };
-        past.current = [...past.current, snapshot].slice(-8);
+        past.current = pushUndoSnapshot(past.current, snapshot);
         setCanUndo(true);
         let shown = false;
         try {
@@ -805,15 +812,24 @@ export function Reader() {
     if (!desktopShell) return;
     let stop = () => {};
     let cancelled = false;
-    void listenForOpenedPdfs((name, bytes, path) => {
-      requestOpenRef.current(name, bytes, path);
-    })
+    void listenForOpenedPdfs(
+      (name, bytes, path) => {
+        if (bytes.byteLength > MAX_PDF_BYTES) {
+          toast.error(PDF_TOO_LARGE);
+          return;
+        }
+        requestOpenRef.current(name, bytes, path);
+      },
+      (error) => {
+        toast.error(invokeMessage(error, "Couldn't open that PDF."));
+      },
+    )
       .then((unlisten) => {
         if (cancelled) unlisten();
         else stop = unlisten;
       })
       .catch((error) => {
-        toast.error(error instanceof Error ? error.message : "Couldn't open that PDF.");
+        toast.error(invokeMessage(error, "Couldn't open that PDF."));
       });
     return () => {
       cancelled = true;
@@ -1584,32 +1600,39 @@ function downloadBytes(bytes: Uint8Array, filename: string) {
 let printFrame: HTMLIFrameElement | null = null;
 let printUrl: string | null = null;
 
+function releasePrintUrl(url: string | null = printUrl) {
+  if (!url || printUrl !== url) return;
+  URL.revokeObjectURL(url);
+  printUrl = null;
+}
+
 function printPdf(bytes: Uint8Array) {
   if (printFrame) {
     printFrame.remove();
-    if (printUrl) URL.revokeObjectURL(printUrl);
+    printFrame = null;
   }
-  printUrl = URL.createObjectURL(pdfBlob(bytes));
+  releasePrintUrl();
+  const url = URL.createObjectURL(pdfBlob(bytes));
+  printUrl = url;
   const frame = document.createElement("iframe");
   frame.className = "q-print-frame";
   frame.title = "Print";
-  frame.src = printUrl;
+  frame.src = url;
   printFrame = frame;
   document.body.appendChild(frame);
+  const finish = () => {
+    frame.remove();
+    if (printFrame === frame) printFrame = null;
+    releasePrintUrl(url);
+  };
   frame.onload = () => {
     const win = frame.contentWindow;
     if (!win) {
-      window.open(printUrl ?? "", "_blank", "noopener");
+      window.open(url, "_blank", "noopener");
+      window.setTimeout(finish, 1500);
       return;
     }
-    win.addEventListener(
-      "afterprint",
-      () => {
-        frame.remove();
-        if (printFrame === frame) printFrame = null;
-      },
-      { once: true },
-    );
+    win.addEventListener("afterprint", finish, { once: true });
     win.focus();
     win.print();
   };

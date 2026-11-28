@@ -1,6 +1,7 @@
-import { base64ToBytes, bytesToBase64 } from "./desktop-bytes.ts";
+import { packPrefixed, unpackPrefixed } from "./byte-prefix.ts";
 import { type FillReport, type FillResult, type FillStatus } from "./fill-report.ts";
 import { invokeMessage } from "./invoke-message.ts";
+import { MAX_PDF_BYTES, PDF_TOO_LARGE } from "./pdf-limit.ts";
 
 /**
  * True only for `npm run build:desktop` / `dev:desktop`. The web build replaces
@@ -27,10 +28,17 @@ export function dismissDefaultAppsPrompt(): void {
   }
 }
 
-type OpenedPdf = { name: string; base64: string; path: string };
+type OpenedPdf = { name: string; path: string };
+
+function invokeBytes(payload: ArrayBuffer | Uint8Array): Uint8Array {
+  const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+  if (bytes.byteLength > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE);
+  return bytes;
+}
 
 export async function listenForOpenedPdfs(
   onOpen: (name: string, bytes: Uint8Array, path: string) => void,
+  onError: (error: unknown) => void = () => {},
 ): Promise<() => void> {
   if (!desktopShell) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
@@ -49,9 +57,21 @@ export async function listenForOpenedPdfs(
       do {
         again = false;
         for (;;) {
-          const next = await invoke<OpenedPdf | null>("take_opened_pdf");
+          let next: OpenedPdf | null;
+          try {
+            next = await invoke<OpenedPdf | null>("take_opened_pdf");
+          } catch (error) {
+            onError(error);
+            break;
+          }
           if (!next) break;
-          onOpen(next.name, base64ToBytes(next.base64), next.path);
+          try {
+            const payload = await invoke<ArrayBuffer>("read_opened_pdf");
+            onOpen(next.name, invokeBytes(payload), next.path);
+          } catch (error) {
+            onError(error);
+            break;
+          }
         }
       } while (again);
     } finally {
@@ -65,25 +85,36 @@ export async function listenForOpenedPdfs(
   });
 }
 
-type FilledPdf = {
-  base64: string;
-  fields?: Array<{ name?: string; status?: string; detail?: string }>;
-};
+type RawField = { name?: string; status?: string; detail?: string };
 
 function fillStatus(status: string | undefined): FillStatus {
   if (status === "written" || status === "skipped" || status === "changed") return status;
   return "skipped";
 }
 
-function filledResult(payload: FilledPdf): FillResult {
+function fillResult(bytes: Uint8Array, fields: RawField[] | undefined): FillResult {
   const report: FillReport = {
-    fields: (payload.fields ?? []).map((field) => ({
+    fields: (fields ?? []).map((field) => ({
       name: field.name?.trim() || "Unnamed field",
       status: fillStatus(field.status),
       detail: field.detail?.trim() || undefined,
     })),
   };
-  return { bytes: base64ToBytes(payload.base64), report };
+  return { bytes, report };
+}
+
+function resultFromPacked(payload: ArrayBuffer | Uint8Array): FillResult {
+  const unpacked = unpackPrefixed(payload);
+  const meta = unpacked.meta;
+  const fields =
+    meta && typeof meta === "object" && "fields" in meta
+      ? (meta as { fields?: RawField[] }).fields
+      : undefined;
+  return fillResult(invokeBytes(unpacked.bytes), fields);
+}
+
+function fieldPayload(fields: Array<{ name: string; kind: string; value: string }>) {
+  return fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value }));
 }
 
 /** Keep the fields on an owner-locked PDF. The Windows app does this. The browser cannot. */
@@ -95,11 +126,9 @@ export async function fillLockedForm(
     throw new Error("Keeping a locked form editable is only available in the Windows app.");
   const { invoke } = await import("@tauri-apps/api/core");
   try {
-    const payload = await invoke<FilledPdf>("fill_locked_form", {
-      base64: bytesToBase64(bytes),
-      fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
-    });
-    return filledResult(payload);
+    const packed = packPrefixed({ fields: fieldPayload(fields) }, bytes);
+    const payload = await invoke<ArrayBuffer>("fill_locked_form", packed);
+    return resultFromPacked(payload);
   } catch (error) {
     throw new Error(invokeMessage(error, "Quill couldn't fill this locked form."));
   }
@@ -114,12 +143,9 @@ export async function releaseLockedForm(
   if (!desktopShell) throw new Error("Removing a lock is only available in the Windows app.");
   const { invoke } = await import("@tauri-apps/api/core");
   try {
-    const payload = await invoke<FilledPdf>("release_locked_form", {
-      base64: bytesToBase64(bytes),
-      fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
-      flatten,
-    });
-    return filledResult(payload);
+    const packed = packPrefixed({ fields: fieldPayload(fields), flatten }, bytes);
+    const payload = await invoke<ArrayBuffer>("release_locked_form", packed);
+    return resultFromPacked(payload);
   } catch (error) {
     throw new Error(invokeMessage(error, "Quill couldn't save that copy."));
   }
@@ -162,10 +188,10 @@ export async function savePdfWithDialog(
   const { invoke } = await import("@tauri-apps/api/core");
   const suggested = filename.toLowerCase().endsWith(".pdf") ? filename : `${filename}.pdf`;
   try {
-    return await invoke<string | null>("save_pdf_copy", {
-      filename: suggested,
-      base64: bytesToBase64(bytes),
-    });
+    return await invoke<string | null>(
+      "save_pdf_copy",
+      packPrefixed({ filename: suggested }, bytes),
+    );
   } catch (error) {
     throw new Error(
       invokeMessage(error, "Couldn't save the PDF. The file you chose was not changed."),
