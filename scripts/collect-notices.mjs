@@ -73,6 +73,7 @@ export function collectNotices({
     pdfjsSection(npmPackages),
     fontSection(projectRoot, npmPackages),
     npmSection(npmPackages),
+    mplSourceSection(cargo.shipped),
     cargoSection(cargo.shipped),
   ];
 
@@ -109,6 +110,7 @@ export function collectNotices({
   for (const pkg of installedNpmPackages(projectRoot)) {
     if (npmPackages.some((shipped) => shipped.name === pkg.name && shipped.version === pkg.version))
       continue;
+    if (isHostOnlyPackage(pkg.name)) continue;
     if (licenseClass(pkg.license) === "permissive") continue;
     review.push({
       name: pkg.name,
@@ -210,29 +212,21 @@ ${files}`;
 }
 
 function webView2Section() {
-  return `Microsoft Edge WebView2 Runtime Bootstrapper
----------------------------------------------
+  return `Microsoft Edge WebView2
+-------------------------
 
-The Windows installer embeds Microsoft's WebView2 download bootstrapper
-(webviewInstallMode downloadBootstrapper in src-tauri/tauri.conf.json).
-The bootstrapper is MicrosoftEdgeWebview2Setup.exe. It downloads the
-Evergreen WebView2 Runtime from Microsoft when that runtime is not already
-installed. The runtime itself is not stored in the installer.
+src-tauri/tauri.conf.json sets webviewInstallMode to downloadBootstrapper.
+The Windows installer does not embed the WebView2 runtime or Microsoft's
+bootstrapper. During installation it downloads the bootstrapper from
+Microsoft and runs it. That bootstrapper then downloads the Evergreen
+WebView2 Runtime if the runtime is not already installed. The runtime is
+not stored in the installer.
 
+The bootstrapper and the runtime are Microsoft software.
 Copyright (c) Microsoft Corporation.
 
-The bootstrapper is Microsoft software. Redistribution is under the
-Microsoft Software License Terms for the Microsoft Edge WebView2 Runtime.
-Those terms require an application that distributes the code to add
-significant primary functionality, to pass on terms that protect the code
-and Microsoft at least as much as Microsoft's terms, to acquire the code
-from Microsoft, and to give end users the notices Microsoft requires.
-Microsoft's trademarks may not be used to suggest that Microsoft makes or
-endorses Quill.
-
-Terms and distribution guidance:
-https://developer.microsoft.com/microsoft-edge/webview2/
-https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution`;
+Distribution follows Microsoft's WebView2 runtime distribution terms:
+https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution`;
 }
 
 function pdfjsSection(npmPackages) {
@@ -333,11 +327,6 @@ function cargoSection(crates) {
     const dir = crate.manifestPath ? dirname(crate.manifestPath) : "";
     const files = dir ? licenseFileEntries(dir) : [];
     const parts = files.map((file) => `----- ${file.name} -----\n\n${file.text.trimEnd()}`);
-    if (/Zlib/i.test(crate.license) && !files.some((file) => /zlib/i.test(file.text))) {
-      parts.push(
-        `----- zlib license (declared ${crate.license}; the crate did not include the zlib text) -----\n\n${ZLIB_LICENSE}`,
-      );
-    }
     const fileText = parts.length
       ? parts.join("\n\n")
       : missingLicense({ name: crate.name, license: crate.license, authors: crate.authors });
@@ -361,11 +350,6 @@ function renderPackage(pkg) {
   const meta = JSON.parse(readFileSync(join(pkg.dir, "package.json"), "utf8"));
   const files = licenseFileEntries(pkg.dir);
   const parts = files.map((file) => `----- ${file.name} -----\n\n${file.text.trimEnd()}`);
-  if (/Zlib/i.test(pkg.license) && !files.some((file) => /zlib/i.test(file.text))) {
-    parts.push(
-      `----- zlib license (declared ${pkg.license}; the package did not include the zlib text) -----\n\n${ZLIB_LICENSE}`,
-    );
-  }
   const fileText = parts.length
     ? parts.join("\n\n")
     : missingLicense({ name: pkg.name, license: pkg.license, authors: authorList(meta) });
@@ -377,24 +361,33 @@ Declared license: ${pkg.license || "(none declared)"}${home}${authors}
 ${fileText}`;
 }
 
-const ZLIB_LICENSE = `This software is provided 'as-is', without any express or implied
-warranty. In no event will the authors be held liable for any damages
-arising from the use of this software.
+function mplSourceSection(crates) {
+  const covered = crates.filter((crate) => /\bMPL-2\.0\b/.test(crate.license));
+  if (covered.length === 0) return "";
+  const entries = covered
+    .map((crate) => {
+      const source = `https://crates.io/crates/${crate.name}/${crate.version}`;
+      const upstream = crate.repository ? `\n  Upstream repository: ${crate.repository}` : "";
+      return `- ${crate.name} ${crate.version}\n  Source Code Form: ${source}${upstream}`;
+    })
+    .join("\n");
+  return `Mozilla Public License source
+-----------------------------
 
-Permission is granted to anyone to use this software for any purpose,
-including commercial applications, and to alter it and redistribute it
-freely, subject to the following restrictions:
+These crates are linked into the Windows app under the Mozilla Public
+License 2.0. Quill does not modify them. The Source Code Form of each
+shipped version is the crate published at that exact version:
 
-1. The origin of this software must not be misrepresented; you must not
-   claim that you wrote the original software. If you use this software
-   in a product, an acknowledgment in the product documentation would be
-   appreciated but is not required.
-2. Altered source versions must be plainly marked as such, and must not be
-   misrepresented as being the original software.
-3. This notice may not be removed or altered from any source distribution.
+${entries}
 
-Jean-loup Gailly
-Mark Adler`;
+To request a copy of any of those versions, open an issue:
+https://github.com/mtironridgelabs/quillpdf/issues`;
+}
+
+/** Platform packages such as lightningcss-linux-* are installed only on that host. */
+export function isHostOnlyPackage(name) {
+  return /-(linux|win32|darwin|android|freebsd|openharmony|wasi|wasm32)(-|$)/.test(name);
+}
 
 function missingLicense(component) {
   const text = omittedLicenseText(component);

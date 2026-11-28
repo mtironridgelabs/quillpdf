@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   cargoDirectDependencies,
   licenseClass,
+  noticesForDisplay,
   packageNameFromSpecifier,
   readManifest,
   reservedFontNames,
@@ -136,6 +137,59 @@ describe("third-party notices", () => {
     );
   });
 
+  it("does not treat proc-macro dependencies as linked into the app", () => {
+    const lib = (id) => ({
+      id,
+      name: id,
+      version: "1.0.0",
+      license: "MIT OR Apache-2.0",
+      targets: [{ kind: ["lib"] }],
+      authors: [],
+    });
+    const macro = (id) => ({
+      id,
+      name: id,
+      version: "1.0.0",
+      license: "MIT OR Apache-2.0",
+      targets: [{ kind: ["proc-macro"] }],
+      authors: [],
+    });
+    const edge = (pkg) => ({ name: pkg, pkg, dep_kinds: [{ kind: null }] });
+    const metadata = {
+      resolve: {
+        root: "quill",
+        nodes: [
+          {
+            id: "quill",
+            deps: [edge("runtime"), edge("serde_derive"), edge("tauri-macros")],
+          },
+          { id: "runtime", deps: [] },
+          { id: "serde_derive", deps: [edge("syn"), edge("quote"), edge("proc-macro2")] },
+          { id: "tauri-macros", deps: [edge("tauri-codegen")] },
+          { id: "tauri-codegen", deps: [edge("quote")] },
+          { id: "syn", deps: [edge("quote"), edge("proc-macro2")] },
+          { id: "quote", deps: [edge("proc-macro2")] },
+          { id: "proc-macro2", deps: [] },
+        ],
+      },
+      packages: [
+        { id: "quill", name: "quill", version: "1.0.2", license: null, targets: [], authors: [] },
+        lib("runtime"),
+        macro("serde_derive"),
+        macro("tauri-macros"),
+        lib("tauri-codegen"),
+        lib("syn"),
+        lib("quote"),
+        lib("proc-macro2"),
+      ],
+    };
+    const { shipped } = shippedCargoPackages(metadata);
+    assert.deepEqual(
+      shipped.map((crate) => crate.name),
+      ["runtime"],
+    );
+  });
+
   it("keeps Quill's copyright and ships the notices with the installer", () => {
     const readme = read("README.md");
     const copyright = read("COPYRIGHT").trimEnd();
@@ -184,7 +238,14 @@ describe("third-party notices", () => {
       "Copyright 2015 The Public Sans Project Authors",
       "Copyright 2024 Mozilla Foundation",
       "Adobe Systems Incorporated",
-      "Microsoft Edge WebView2 Runtime Bootstrapper",
+      "webviewInstallMode to downloadBootstrapper",
+      "https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution",
+      "Quill does not modify them.",
+      "https://crates.io/crates/cssparser/0.37.0",
+      "https://crates.io/crates/selectors/0.38.0",
+      "https://crates.io/crates/dtoa-short/0.3.5",
+      "https://crates.io/crates/option-ext/0.2.0",
+      "https://github.com/mtironridgelabs/quillpdf/issues",
       "Copyright (c) 2021 Bill Avery",
       "Copyright (c) 2016 Dropbox, Inc.",
       "Copyright (c) Anton Korzunov",
@@ -220,6 +281,16 @@ describe("third-party notices", () => {
     assert.ok(
       manifest.review.some((item) => item.name === "lightningcss" && item.shipped === false),
     );
+    assert.equal(
+      manifest.review.some((item) => /-(linux|win32|darwin)-/.test(item.name)),
+      false,
+    );
+    const foldhash = crateNotice(notices, "foldhash 0.2.0");
+    assert.match(foldhash, /Orson Peters/);
+    assert.equal(foldhash.includes("Jean-loup Gailly"), false);
+    const bytemuck = crateNotice(notices, "bytemuck 1.25.2");
+    assert.match(bytemuck, /Lokathor/);
+    assert.equal(bytemuck.includes("Jean-loup Gailly"), false);
     assert.ok(
       manifest.review.some(
         (item) => item.name === "pdfium licenses/icu.txt" && item.shipped === false,
@@ -227,7 +298,20 @@ describe("third-party notices", () => {
     );
   });
 
+  it("hides the manifest comment in the Licenses view", () => {
+    const notices = read("THIRD_PARTY_NOTICES");
+    const shown = noticesForDisplay(notices);
+    assert.equal(shown.includes("quill-notices-manifest"), false);
+    assert.match(shown, /Third-party notices/);
+    assert.equal(readManifest(notices).pdfium.chromium, "8165");
+  });
+
   it("matches cargo metadata for the Windows shell when cargo can run offline", () => {
+    const cargo = spawnSync("cargo", ["--version"], { encoding: "utf8" });
+    if (cargo.error) {
+      console.log("skip: cargo is not installed, so the Windows crate list was not rechecked");
+      return;
+    }
     const manifestPath = join(root, "src-tauri", "Cargo.toml");
     const args = [
       "metadata",
@@ -244,15 +328,37 @@ describe("third-party notices", () => {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
-    if (result.status !== 0)
+    if (result.status !== 0) {
       result = spawnSync("cargo", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
-    if (result.status !== 0) return;
+    }
+    if (result.status !== 0) {
+      assert.fail(
+        `cargo metadata failed, so the Windows crate list could not be rechecked.\n${result.stderr || result.stdout || result.error || ""}`,
+      );
+    }
     const metadata = JSON.parse(result.stdout);
     const { shipped } = shippedCargoPackages(metadata);
     const manifest = readManifest(read("THIRD_PARTY_NOTICES"));
+    for (const name of ["syn", "tauri-codegen", "serde_derive", "tauri-macros"]) {
+      assert.equal(
+        shipped.some((crate) => crate.name === name),
+        false,
+        `${name} is compile-time only and must not be listed as linked into the app`,
+      );
+    }
     assert.deepEqual(
       manifest.cargo.map(({ name, version, license }) => ({ name, version, license })),
       shipped.map(({ name, version, license }) => ({ name, version, license })),
     );
   });
 });
+
+function crateNotice(notices, heading) {
+  const start = notices.indexOf(`\n${heading}\n`);
+  assert.ok(start >= 0, `notices are missing ${heading}`);
+  const declared = notices.indexOf("\nDeclared license:", start + heading.length);
+  const nextDeclared = notices.indexOf("\nDeclared license:", declared + 1);
+  assert.ok(nextDeclared > declared, `notices have no crate after ${heading}`);
+  const boundary = notices.lastIndexOf("\n\n", nextDeclared);
+  return notices.slice(start, boundary);
+}

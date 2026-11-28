@@ -309,8 +309,12 @@ export function shippedCargoPackages(metadata) {
     const pkg = packages.get(id);
     if (!node || !pkg) continue;
     if (id !== rootId) {
-      if (isProcMacroOnly(pkg)) compileOnly.push(pkg);
-      else shipped.push(summarizeCrate(pkg));
+      if (isProcMacroOnly(pkg)) {
+        compileOnly.push(pkg);
+        // Dependencies of a proc-macro are compile-time only unless a normal edge reaches them.
+        continue;
+      }
+      shipped.push(summarizeCrate(pkg));
     }
     for (const dep of node.deps ?? []) {
       if (!isRuntimeEdge(dep)) continue;
@@ -353,13 +357,13 @@ function isRuntimeEdge(dep) {
 }
 
 function isProcMacroOnly(pkg) {
-  const targets = (pkg.targets ?? []).filter(
-    (target) => !(target.kind ?? []).includes("custom-build"),
+  // Test, bench, and example targets are not linked. A derive crate is still a proc-macro
+  // when it also ships those targets.
+  const linked = (pkg.targets ?? []).filter((target) =>
+    (target.kind ?? []).some((kind) => !["custom-build", "test", "bench", "example"].includes(kind)),
   );
-  if (targets.length === 0) return false;
-  return targets.every(
-    (target) => (target.kind ?? []).includes("proc-macro") && !(target.kind ?? []).includes("lib"),
-  );
+  if (linked.length === 0) return false;
+  return linked.every((target) => (target.kind ?? []).includes("proc-macro"));
 }
 
 export function cargoDirectDependencies(cargoToml) {
@@ -461,6 +465,13 @@ export function sha256Hex(bytes) {
 
 export function embedManifest(body, manifest) {
   return `${body.trimEnd()}\n\n${MANIFEST_BEGIN}\n${JSON.stringify(manifest, null, 2)}\n${MANIFEST_END}\n`;
+}
+
+/** The Licenses view hides the machine-readable manifest at the end of the file. */
+export function noticesForDisplay(text) {
+  const start = text.lastIndexOf(MANIFEST_BEGIN);
+  if (start < 0) return text;
+  return `${text.slice(0, start).trimEnd()}\n`;
 }
 
 export function readManifest(text) {

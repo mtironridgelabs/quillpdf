@@ -53,26 +53,11 @@ import {
 } from "@/lib/page-answers";
 import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
 import { invokeMessage } from "@/lib/invoke-message";
-import {
-  MAX_PDF_BYTES,
-  PDF_TOO_LARGE,
-  readCappedPdfFile,
-  rejectOversizedPdf,
-} from "@/lib/pdf-limit";
+import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile, rejectOversizedPdf } from "@/lib/pdf-limit";
 import { pushUndoSnapshot } from "@/lib/undo-stack";
 import { fieldsFromValues } from "@/lib/raster-fill";
 import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
-import {
-  isOwnerLocked,
-  LOCKED_FIELDS,
-  LOCKED_FIELDS_BROWSER,
-  LOCKED_PAGES,
-  LOCKED_PAGES_BROWSER,
-  releasedCopyName,
-  savedCopyMessage,
-  TEXT_BOX,
-  TEXT_BOX_LOCKED,
-} from "@/lib/save-plan";
+import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
 import { openPdfDocument } from "@/lib/pdfjs-client";
 import {
   checkAndInstallUpdate,
@@ -126,12 +111,7 @@ async function fieldAnchors(pdf: PDFDocumentProxy): Promise<FieldAnchor[]> {
         id: String(annot.id ?? ""),
         name: typeof annot.fieldName === "string" ? annot.fieldName : "",
         page,
-        rect: [rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0] as [
-          number,
-          number,
-          number,
-          number,
-        ],
+        rect: [rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0] as [number, number, number, number],
       });
     }
   }
@@ -143,14 +123,7 @@ const PENS = [
   { id: "green", label: "Green", color: "#2E8B45", width: 3.5, alpha: 1, highlighter: false },
   { id: "blue", label: "Blue", color: "#2B6CB0", width: 3.5, alpha: 1, highlighter: false },
   { id: "black", label: "Black", color: "#1B2330", width: 3.5, alpha: 1, highlighter: false },
-  {
-    id: "highlight",
-    label: "Yellow highlighter",
-    color: "#F5D90A",
-    width: 22,
-    alpha: 0.45,
-    highlighter: true,
-  },
+  { id: "highlight", label: "Yellow highlighter", color: "#F5D90A", width: 22, alpha: 0.45, highlighter: true },
 ] as const;
 
 export function Reader() {
@@ -224,14 +197,7 @@ export function Reader() {
   fieldValuesRef.current = fieldValues;
   notesRef.current = notes;
   dialogRef.current =
-    answerDrop !== null ||
-    leaving ||
-    pending !== null ||
-    askDefaultApps ||
-    lockedPrompt ||
-    pageLock ||
-    insertOpen ||
-    licensesOpen;
+    answerDrop !== null || leaving || pending !== null || askDefaultApps || lockedPrompt || pageLock || insertOpen || licensesOpen;
   const numPages = doc?.pdf.numPages ?? 0;
 
   const goTo = useCallback((next: number) => {
@@ -239,75 +205,67 @@ export function Reader() {
     setScrollRequest((value) => value + 1);
   }, []);
 
-  const show = useCallback(
-    async (name: string, bytes: Uint8Array, atPage: number, carry?: AnswerCarry) => {
-      dropEpoch.current += 1;
-      setAnswerDrop(null);
-      const generation = ++genRef.current;
-      const pdf = await openPdfDocument(bytes);
+  const show = useCallback(async (name: string, bytes: Uint8Array, atPage: number, carry?: AnswerCarry) => {
+    dropEpoch.current += 1;
+    setAnswerDrop(null);
+    const generation = ++genRef.current;
+    const pdf = await openPdfDocument(bytes);
+    if (generation !== genRef.current) {
+      await pdf.destroy();
+      return false;
+    }
+    let fields = false;
+    let ownerLocked = false;
+    try {
+      const objects = await pdf.getFieldObjects();
+      fields = Boolean(objects && Object.keys(objects).length > 0);
+    } catch {
+      fields = false;
+    }
+    try {
+      ownerLocked = isOwnerLocked(await pdf.getPermissions());
+    } catch {
+      ownerLocked = false;
+    }
+    if (generation !== genRef.current) {
+      await pdf.destroy();
+      return false;
+    }
+    let carriedValues: Record<string, string> = {};
+    let carriedNotes: HeldNote[] = [];
+    if (carry?.remap) {
+      const after = await fieldAnchors(pdf);
       if (generation !== genRef.current) {
         await pdf.destroy();
         return false;
       }
-      let fields = false;
-      let ownerLocked = false;
-      try {
-        const objects = await pdf.getFieldObjects();
-        fields = Boolean(objects && Object.keys(objects).length > 0);
-      } catch {
-        fields = false;
-      }
-      try {
-        ownerLocked = isOwnerLocked(await pdf.getPermissions());
-      } catch {
-        ownerLocked = false;
-      }
-      if (generation !== genRef.current) {
-        await pdf.destroy();
-        return false;
-      }
-      let carriedValues: Record<string, string> = {};
-      let carriedNotes: HeldNote[] = [];
-      if (carry?.remap) {
-        const after = await fieldAnchors(pdf);
-        if (generation !== genRef.current) {
-          await pdf.destroy();
-          return false;
-        }
-        carriedValues = remapAnswers(
-          carry.remap.anchors,
-          after,
-          carry.values,
-          carry.remap.destinations,
-        );
-        carriedNotes = carry.notes;
-      } else if (carry) {
-        carriedValues = carry.values;
-        carriedNotes = carry.notes;
-      }
-      const previous = pdfRef.current;
-      pdfRef.current = pdf;
-      bytesRef.current = bytes;
-      nameRef.current = name;
-      setDoc({ name, pdf });
-      lockedRef.current = ownerLocked;
-      setLocked(ownerLocked);
-      setFillable(fields);
-      setFieldValues(carriedValues);
-      setNotes(carriedNotes);
-      if (!carry) {
-        setFilling(false);
-        setPlacing(false);
-      }
-      const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
-      setPage(clamped);
-      setSelected([]);
-      setScrollRequest((value) => value + 1);
-      await previous?.destroy();
-      return true;
-    },
-    [],
-  );
+      carriedValues = remapAnswers(carry.remap.anchors, after, carry.values, carry.remap.destinations);
+      carriedNotes = carry.notes;
+    } else if (carry) {
+      carriedValues = carry.values;
+      carriedNotes = carry.notes;
+    }
+    const previous = pdfRef.current;
+    pdfRef.current = pdf;
+    bytesRef.current = bytes;
+    nameRef.current = name;
+    setDoc({ name, pdf });
+    lockedRef.current = ownerLocked;
+    setLocked(ownerLocked);
+    setFillable(fields);
+    setFieldValues(carriedValues);
+    setNotes(carriedNotes);
+    if (!carry) {
+      setFilling(false);
+      setPlacing(false);
+    }
+    const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
+    setPage(clamped);
+    setSelected([]);
+    setScrollRequest((value) => value + 1);
+    await previous?.destroy();
+    return true;
+  }, []);
 
   const rememberOpen = useCallback((path: string | null) => {
     const generation = ++openGeneration.current;
@@ -332,9 +290,7 @@ export function Reader() {
           try {
             await rememberOpen(sourcePath);
           } catch (error) {
-            toast.error(
-              shownError(error, "Quill couldn't protect the original PDF from being overwritten."),
-            );
+            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
           }
         }
       } catch (error) {
@@ -375,11 +331,7 @@ export function Reader() {
   );
 
   const edit = useCallback(
-    async (
-      run: (bytes: Uint8Array) => Promise<Uint8Array>,
-      atPage: number | undefined,
-      change: PageChange,
-    ) => {
+    async (run: (bytes: Uint8Array) => Promise<Uint8Array>, atPage: number | undefined, change: PageChange) => {
       const bytes = bytesRef.current;
       const pdf = pdfRef.current;
       if (!bytes || !pdf || busyRef.current) return false;
@@ -485,16 +437,7 @@ export function Reader() {
       if (session !== sessionRef.current) return;
       const shown = await show(nameRef.current, entry.bytes, pageRef.current, { values, notes });
       if (session !== sessionRef.current || !shown) return;
-      setDirty(
-        dirtyAfterPageUndo(
-          values,
-          entry.values,
-          notes,
-          entry.notes,
-          entry.dirty,
-          past.current.length > 0,
-        ),
-      );
+      setDirty(dirtyAfterPageUndo(values, entry.values, notes, entry.notes, entry.dirty, past.current.length > 0));
     } catch (error) {
       if (session !== sessionRef.current) return;
       past.current.push(entry);
@@ -547,8 +490,7 @@ export function Reader() {
         past.current = [];
         setCanUndo(false);
       }
-      if (follow.reload && saved.bytes !== bytes)
-        await show(nameRef.current, saved.bytes, pageRef.current);
+      if (follow.reload && saved.bytes !== bytes) await show(nameRef.current, saved.bytes, pageRef.current);
       if (follow.markClean) setDirty(false);
       announceSave(saved);
       return follow.allowClose ? "saved" : "partial";
@@ -625,10 +567,7 @@ export function Reader() {
     try {
       const out = await extractPages(bytes, indices);
       const label = pageListLabel(indices.map((index) => index + 1));
-      const saved = await deliverBytes(
-        out,
-        `${nameRef.current.replace(/\.pdf$/i, "")} (pages ${label}).pdf`,
-      );
+      const saved = await deliverBytes(out, `${nameRef.current.replace(/\.pdf$/i, "")} (pages ${label}).pdf`);
       if (!saved) return;
       toast.success(
         desktopShell
@@ -673,12 +612,7 @@ export function Reader() {
             try {
               await rememberOpen(path);
             } catch (error) {
-              toast.error(
-                shownError(
-                  error,
-                  "Quill couldn't protect the original PDF from being overwritten.",
-                ),
-              );
+              toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
             }
           }
           if (lockedRef.current) {
@@ -744,19 +678,7 @@ export function Reader() {
 
   const placeNote = useCallback((pageNumber: number, x: number, y: number) => {
     const id = crypto.randomUUID();
-    setNotes((current) => [
-      ...current,
-      {
-        id,
-        page: pageNumber,
-        x,
-        y,
-        text: "",
-        size: NOTE_SIZE,
-        width: NOTE_WIDTH,
-        height: NOTE_HEIGHT,
-      },
-    ]);
+    setNotes((current) => [...current, { id, page: pageNumber, x, y, text: "", size: NOTE_SIZE, width: NOTE_WIDTH, height: NOTE_HEIGHT }]);
     setFocusNote(id);
     setPlacing(false);
     setDirty(true);
@@ -976,9 +898,7 @@ export function Reader() {
     setAskDefaultApps(false);
     if (!openSettings) return;
     void openDefaultApps().catch((error) => {
-      toast.error(
-        error instanceof Error ? error.message : "Couldn't open Windows default app settings.",
-      );
+      toast.error(error instanceof Error ? error.message : "Couldn't open Windows default app settings.");
     });
   }, []);
 
@@ -1065,26 +985,10 @@ export function Reader() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [
-    chosen,
-    doc,
-    edit,
-    goTo,
-    leaveFill,
-    leavePresent,
-    mode,
-    numPages,
-    printCurrent,
-    saveCopy,
-    undo,
-  ]);
+  }, [chosen, doc, edit, goTo, leaveFill, leavePresent, mode, numPages, printCurrent, saveCopy, undo]);
 
   const confirmCopy = answerDrop
-    ? removeConfirmCopy(
-        answerDrop.indices.length,
-        pageListLabel(answerDrop.pages),
-        answerDrop.pages.length,
-      )
+    ? removeConfirmCopy(answerDrop.indices.length, pageListLabel(answerDrop.pages), answerDrop.pages.length)
     : null;
 
   return (
@@ -1120,19 +1024,7 @@ export function Reader() {
               <Type size={22} strokeWidth={1.5} />
             </button>
           </div>
-          <button
-            type="button"
-            className="q-fill-save"
-            disabled={busy}
-            title={
-              locked
-                ? desktopShell
-                  ? LOCKED_FIELDS
-                  : LOCKED_FIELDS_BROWSER
-                : "Save a copy. The fields stay editable."
-            }
-            onClick={() => void saveCopy()}
-          >
+          <button type="button" className="q-fill-save" disabled={busy} title={locked ? (desktopShell ? LOCKED_FIELDS : LOCKED_FIELDS_BROWSER) : "Save a copy. The fields stay editable."} onClick={() => void saveCopy()}>
             Save a copy
           </button>
           <button type="button" className="q-exit" aria-label="Leave forms" onClick={leaveFill}>
@@ -1170,22 +1062,12 @@ export function Reader() {
                   <MarkerIcon color={item.color} highlighter={item.highlighter} />
                 </button>
               ))}
-              <button
-                type="button"
-                className="q-float"
-                aria-label="Erase all markups"
-                onClick={() => setStrokes([])}
-              >
+              <button type="button" className="q-float" aria-label="Erase all markups" onClick={() => setStrokes([])}>
                 <EraserIcon />
               </button>
             </div>
           </div>
-          <button
-            type="button"
-            className="q-exit"
-            aria-label="Leave presentation"
-            onClick={leavePresent}
-          >
+          <button type="button" className="q-exit" aria-label="Leave presentation" onClick={leavePresent}>
             <X size={22} strokeWidth={1.5} />
           </button>
         </>
@@ -1193,13 +1075,7 @@ export function Reader() {
         <header className="q-bar">
           <div className="q-brand">
             {doc ? (
-              <button
-                type="button"
-                className="q-brand-hit"
-                onClick={requestClose}
-                aria-label="Close this PDF"
-                disabled={busy}
-              >
+              <button type="button" className="q-brand-hit" onClick={requestClose} aria-label="Close this PDF" disabled={busy}>
                 <img className="q-logo" src={appUrl("/quill-logo.png")} alt="" />
               </button>
             ) : (
@@ -1218,12 +1094,7 @@ export function Reader() {
               Open
             </button>
             {desktopShell && !doc ? (
-              <button
-                type="button"
-                className="q-btn"
-                disabled={updating}
-                onClick={() => void onUpdate()}
-              >
+              <button type="button" className="q-btn" disabled={updating} onClick={() => void onUpdate()}>
                 {updating ? "Checking…" : "Update"}
               </button>
             ) : null}
@@ -1239,13 +1110,7 @@ export function Reader() {
                     type="button"
                     className="q-btn"
                     disabled={busy}
-                    title={
-                      locked
-                        ? desktopShell
-                          ? LOCKED_PAGES
-                          : LOCKED_PAGES_BROWSER
-                        : "Insert pages from another PDF. Fillable fields come with the pages."
-                    }
+                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Insert pages from another PDF. Fillable fields come with the pages."}
                     onClick={() => {
                       if (locked) {
                         setPageLock(true);
@@ -1257,19 +1122,7 @@ export function Reader() {
                   >
                     Insert
                   </button>
-                  <button
-                    type="button"
-                    className="q-btn"
-                    disabled={busy}
-                    title={
-                      locked
-                        ? desktopShell
-                          ? LOCKED_PAGES
-                          : LOCKED_PAGES_BROWSER
-                        : "Extract selected pages. Fillable fields come with the pages."
-                    }
-                    onClick={() => void extract()}
-                  >
+                  <button type="button" className="q-btn" disabled={busy} title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Extract selected pages. Fillable fields come with the pages."} onClick={() => void extract()}>
                     <FileOutput {...icon} />
                     Extract
                   </button>
@@ -1277,13 +1130,7 @@ export function Reader() {
                     type="button"
                     className="q-btn icon"
                     disabled={busy || numPages < 2}
-                    title={
-                      locked
-                        ? desktopShell
-                          ? LOCKED_PAGES
-                          : LOCKED_PAGES_BROWSER
-                        : "Remove selected pages"
-                    }
+                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Remove selected pages"}
                     aria-label="Remove selected pages"
                     onClick={() => void requestRemove()}
                   >
@@ -1295,15 +1142,9 @@ export function Reader() {
                     type="button"
                     className="q-btn icon"
                     disabled={busy}
-                    title={
-                      locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate left"
-                    }
+                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate left"}
                     aria-label="Rotate left"
-                    onClick={() =>
-                      void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, {
-                        kind: "rotate",
-                      })
-                    }
+                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, { kind: "rotate" })}
                   >
                     <RotateCcw {...icon} />
                   </button>
@@ -1311,15 +1152,9 @@ export function Reader() {
                     type="button"
                     className="q-btn icon"
                     disabled={busy}
-                    title={
-                      locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate right"
-                    }
+                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate right"}
                     aria-label="Rotate right"
-                    onClick={() =>
-                      void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, {
-                        kind: "rotate",
-                      })
-                    }
+                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, { kind: "rotate" })}
                   >
                     <RotateCw {...icon} />
                   </button>
@@ -1360,20 +1195,10 @@ export function Reader() {
                   >
                     Fit width
                   </button>
-                  <button
-                    type="button"
-                    className="q-btn icon"
-                    aria-label="Zoom out"
-                    onClick={() => onZoom(1 / 1.1)}
-                  >
+                  <button type="button" className="q-btn icon" aria-label="Zoom out" onClick={() => onZoom(1 / 1.1)}>
                     <Minus {...icon} />
                   </button>
-                  <button
-                    type="button"
-                    className="q-btn icon"
-                    aria-label="Zoom in"
-                    onClick={() => onZoom(1.1)}
-                  >
+                  <button type="button" className="q-btn icon" aria-label="Zoom in" onClick={() => onZoom(1.1)}>
                     <Plus {...icon} />
                   </button>
                 </span>
@@ -1415,46 +1240,17 @@ export function Reader() {
                       <ChevronRight {...icon} />
                     </button>
                   </span>
-                  <button
-                    type="button"
-                    className="q-btn"
-                    title={
-                      locked
-                        ? desktopShell
-                          ? LOCKED_FIELDS
-                          : LOCKED_FIELDS_BROWSER
-                        : "Fill the fields. Save a copy keeps them editable."
-                    }
-                    onClick={enterFill}
-                  >
+                  <button type="button" className="q-btn" title={locked ? (desktopShell ? LOCKED_FIELDS : LOCKED_FIELDS_BROWSER) : "Fill the fields. Save a copy keeps them editable."} onClick={enterFill}>
                     Forms
                   </button>
                   <button type="button" className="q-btn" onClick={enterPresent}>
                     Present
                   </button>
-                  <button
-                    type="button"
-                    className="q-btn"
-                    disabled={busy}
-                    title="Print (Ctrl+P)"
-                    onClick={printCurrent}
-                  >
+                  <button type="button" className="q-btn" disabled={busy} title="Print (Ctrl+P)" onClick={printCurrent}>
                     <Printer {...icon} />
                     Print
                   </button>
-                  <button
-                    type="button"
-                    className="q-btn primary"
-                    disabled={busy}
-                    title={
-                      locked
-                        ? desktopShell
-                          ? LOCKED_FIELDS
-                          : LOCKED_FIELDS_BROWSER
-                        : "Save a copy. The fields stay editable."
-                    }
-                    onClick={saveCopy}
-                  >
+                  <button type="button" className="q-btn primary" disabled={busy} title={locked ? (desktopShell ? LOCKED_FIELDS : LOCKED_FIELDS_BROWSER) : "Save a copy. The fields stay editable."} onClick={saveCopy}>
                     <Download {...icon} />
                     Save a copy
                   </button>
@@ -1470,8 +1266,7 @@ export function Reader() {
             </p>
           ) : fillable ? (
             <p className="q-form-note">
-              This PDF has fillable fields. Use Forms to type on the page. Save a copy keeps the
-              fields editable.
+              This PDF has fillable fields. Use Forms to type on the page. Save a copy keeps the fields editable.
             </p>
           ) : null}
         </header>
@@ -1523,12 +1318,7 @@ export function Reader() {
             scrollBlock={presenting ? "start" : "nearest"}
             ink={
               presenting
-                ? {
-                    active: inking,
-                    pen: { color: pen.color, width: pen.width, alpha: pen.alpha },
-                    strokes,
-                    onCommit: addStroke,
-                  }
+                ? { active: inking, pen: { color: pen.color, width: pen.width, alpha: pen.alpha }, strokes, onCommit: addStroke }
                 : null
             }
             fill={
@@ -1545,21 +1335,15 @@ export function Reader() {
                     },
                     onPlace: placeNote,
                     onNoteText: (id, text) => {
-                      setNotes((current) =>
-                        current.map((note) => (note.id === id ? { ...note, text } : note)),
-                      );
+                      setNotes((current) => current.map((note) => (note.id === id ? { ...note, text } : note)));
                       setDirty(true);
                     },
                     onNoteMove: (id, x, y) => {
-                      setNotes((current) =>
-                        current.map((note) => (note.id === id ? { ...note, x, y } : note)),
-                      );
+                      setNotes((current) => current.map((note) => (note.id === id ? { ...note, x, y } : note)));
                       setDirty(true);
                     },
                     onNoteResize: (id, width, height) => {
-                      setNotes((current) =>
-                        current.map((note) => (note.id === id ? { ...note, width, height } : note)),
-                      );
+                      setNotes((current) => current.map((note) => (note.id === id ? { ...note, width, height } : note)));
                       setDirty(true);
                     },
                     onNoteRemove: (id) => {
@@ -1577,11 +1361,7 @@ export function Reader() {
         <main className="q-welcome">
           <div className="q-welcome-row">
             <img className="q-logo q-logo-hero" src={appUrl("/quill-logo.png")} alt="" />
-            <button
-              type="button"
-              className="q-btn primary"
-              onClick={() => openRef.current?.click()}
-            >
+            <button type="button" className="q-btn primary" onClick={() => openRef.current?.click()}>
               <FolderOpen {...icon} />
               Open a PDF
             </button>
@@ -1608,19 +1388,13 @@ export function Reader() {
         busy={busy}
         onClose={() => setInsertOpen(false)}
         onInsert={(bytes, indices, beforeIndex) => {
-          void edit(
-            (current) => insertPages(current, bytes, indices, beforeIndex),
-            beforeIndex + 1,
-            {
-              kind: "insert",
-              beforeIndex,
-              count: indices.length,
-            },
-          ).then((ok) => {
+          void edit((current) => insertPages(current, bytes, indices, beforeIndex), beforeIndex + 1, {
+            kind: "insert",
+            beforeIndex,
+            count: indices.length,
+          }).then((ok) => {
             if (ok) {
-              toast.success(
-                `Inserted ${indices.length} ${indices.length === 1 ? "page" : "pages"}.`,
-              );
+              toast.success(`Inserted ${indices.length} ${indices.length === 1 ? "page" : "pages"}.`);
               setInsertOpen(false);
             }
           });
@@ -1641,9 +1415,7 @@ export function Reader() {
             <Dialog.Title asChild>
               <h2>Save a copy first?</h2>
             </Dialog.Title>
-            <Dialog.Description>
-              This PDF has changes that are not in a saved copy.
-            </Dialog.Description>
+            <Dialog.Description>This PDF has changes that are not in a saved copy.</Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => finishLeave("keep")}>
                 Keep editing
@@ -1665,9 +1437,7 @@ export function Reader() {
             <Dialog.Title asChild>
               <h2>Discard unsaved changes?</h2>
             </Dialog.Title>
-            <Dialog.Description>
-              The PDF you have open has edits that are not in a saved copy.
-            </Dialog.Description>
+            <Dialog.Description>The PDF you have open has edits that are not in a saved copy.</Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => setPending(null)}>
                 Keep editing
@@ -1696,18 +1466,14 @@ export function Reader() {
               <h2>Choose how PDFs open</h2>
             </Dialog.Title>
             <Dialog.Description>
-              Quill is in the Open with list. It does not change your default PDF app. If you want
-              PDFs to open in Quill, choose it in Windows default apps.
+              Quill is in the Open with list. It does not change your default PDF app. If you want PDFs to
+              open in Quill, choose it in Windows default apps.
             </Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => finishDefaultApps(false)}>
                 Not now
               </button>
-              <button
-                type="button"
-                className="q-btn primary"
-                onClick={() => finishDefaultApps(true)}
-              >
+              <button type="button" className="q-btn primary" onClick={() => finishDefaultApps(true)}>
                 Open default app settings
               </button>
             </div>
@@ -1734,16 +1500,8 @@ export function Reader() {
                   const drop = answerDrop;
                   setAnswerDrop(null);
                   const pdf = pdfRef.current;
-                  if (
-                    !drop ||
-                    !pdf ||
-                    !confirmStillApplies(drop.epoch, dropEpoch.current, drop.indices, pdf.numPages)
-                  )
-                    return;
-                  void edit((bytes) => removePages(bytes, drop.indices), drop.atPage, {
-                    kind: "remove",
-                    indices: drop.indices,
-                  });
+                  if (!drop || !pdf || !confirmStillApplies(drop.epoch, dropEpoch.current, drop.indices, pdf.numPages)) return;
+                  void edit((bytes) => removePages(bytes, drop.indices), drop.atPage, { kind: "remove", indices: drop.indices });
                 }}
               >
                 {confirmCopy ? confirmCopy.remove : "Remove the page"}
@@ -1752,11 +1510,7 @@ export function Reader() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <LockedSaveDialog
-        open={lockedPrompt}
-        canKeepFields={desktopShell}
-        onChoose={finishLockedChoice}
-      />
+      <LockedSaveDialog open={lockedPrompt} canKeepFields={desktopShell} onChoose={finishLockedChoice} />
       <LockedPagesDialog
         open={pageLock}
         canRelease={desktopShell}
@@ -1781,16 +1535,7 @@ function MarkerIcon({ color, highlighter }: { color: string; highlighter: boolea
     return (
       <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
         <g transform="rotate(-42 12 12)">
-          <rect
-            x="4.5"
-            y="3"
-            width="15"
-            height="11"
-            rx="1.2"
-            fill={color}
-            stroke="#1B2330"
-            strokeWidth="1"
-          />
+          <rect x="4.5" y="3" width="15" height="11" rx="1.2" fill={color} stroke="#1B2330" strokeWidth="1" />
           <rect x="4.5" y="11.2" width="15" height="2.2" fill="#1B2330" opacity="0.35" />
           <path d="M6 13.4h12l-1.4 5.2h-9.2z" fill={color} stroke="#1B2330" strokeWidth="1" />
         </g>
@@ -1812,16 +1557,7 @@ function EraserIcon() {
   return (
     <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
       <g transform="rotate(-42 12 12)">
-        <rect
-          x="5"
-          y="8"
-          width="14"
-          height="8"
-          rx="1.2"
-          fill="#F3C1BC"
-          stroke="#1B2330"
-          strokeWidth="1.2"
-        />
+        <rect x="5" y="8" width="14" height="8" rx="1.2" fill="#F3C1BC" stroke="#1B2330" strokeWidth="1.2" />
         <path d="M5 12.2h14" stroke="#1B2330" strokeWidth="1" />
       </g>
     </svg>

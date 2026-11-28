@@ -2,6 +2,13 @@ import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { appUrl } from "@/lib/app-url";
 
+/** Hide the machine-readable manifest. The installed file keeps it. */
+function noticesForDisplay(text: string) {
+  const start = text.lastIndexOf("<!-- quill-notices-manifest");
+  if (start < 0) return text;
+  return `${text.slice(0, start).trimEnd()}\n`;
+}
+
 export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const [text, setText] = useState("");
   const [failed, setFailed] = useState(false);
@@ -17,7 +24,7 @@ export function LicensesDialog({ open, onClose }: { open: boolean; onClose: () =
         return response.text();
       })
       .then((body) => {
-        if (!controller.signal.aborted) setText(body);
+        if (!controller.signal.aborted) setText(noticesForDisplay(body));
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
