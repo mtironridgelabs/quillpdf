@@ -2,8 +2,8 @@
 /**
  * Static SPA build embedded by the Tauri shell.
  *
- * Leaves `npm run build` (Vercel / Nitro) alone. Sets QUILL_DESKTOP so Vite
- * emits client files to dist/desktop and does not inject the Grok network script.
+ * Leaves `npm run build` (the browser / Nitro build) alone. Sets QUILL_DESKTOP
+ * so Vite emits client files to dist/desktop.
  */
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -17,8 +17,6 @@ const env = {
   ...process.env,
   QUILL_DESKTOP: "1",
   VITE_QUILL_DESKTOP: "1",
-  // Offline shell: do not inject https://grok.com/.../extensions.js.
-  VITE_GROK_EXTENSIONS: "0",
 };
 
 const child = spawn(process.execPath, [join(root, "scripts/with-app-env.mjs"), "vite", "build"], {

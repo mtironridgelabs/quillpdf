@@ -12,7 +12,6 @@ const env = {
   ...process.env,
   QUILL_DESKTOP: "1",
   VITE_QUILL_DESKTOP: "1",
-  VITE_GROK_EXTENSIONS: "0",
 };
 
 const child = spawn(

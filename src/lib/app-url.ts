@@ -1,9 +1,5 @@
-import { previewPathPrefix } from "@/lib/preview-path-prefix";
-
-/** Asset path that still resolves when the preview is mounted under a port prefix. */
+/** Public asset path. pdf.js cmaps, standard fonts, and the logo live in `public/`. */
 export function appUrl(path: string) {
   const clean = path.replace(/^\/+/, "");
-  if (typeof window === "undefined") return `/${clean}`;
-  const prefix = previewPathPrefix(window.location.hostname, window.location.pathname) ?? "";
-  return `${prefix}/${clean}`;
+  return `/${clean}`;
 }
