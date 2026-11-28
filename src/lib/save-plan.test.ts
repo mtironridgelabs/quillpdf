@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { saveFollowThrough } from "./fill-report.ts";
 import {
   LOCKED_FIELDS,
   LOCKED_FIELDS_BROWSER,
@@ -46,6 +47,38 @@ describe("locked form save", () => {
     assert.match(savedCopyMessage("picture-notes"), /cannot be edited later/);
     assert.match(savedCopyMessage("picture-failed", "Quill couldn't find its PDF library."), /PDF library/);
     assert.match(savedCopyMessage("picture-failed", "Quill couldn't find its PDF library."), /cannot be edited later/);
+    const partial = savedCopyMessage("fields", undefined, {
+      fields: [
+        { name: "City", status: "written" },
+        { name: "Plan", status: "skipped", detail: "that choice isn't on the form" },
+        { name: "Notes", status: "changed", detail: "couldn't draw these characters: 東京" },
+      ],
+    });
+    assert.match(partial, /Saved a copy/);
+    assert.match(partial, /Some answers were not written: Plan \(that choice isn't on the form\)/);
+    assert.match(partial, /Some answers were changed: Notes \(couldn't draw these characters: 東京\)/);
+    assert.equal(partial.includes("City"), false);
+    const skipped = saveFollowThrough({
+      notice: "fields",
+      report: { fields: [{ name: "Plan", status: "skipped", detail: "that choice isn't on the form" }] },
+    });
+    assert.deepEqual(skipped, { reload: false, markClean: false, allowClose: false });
+    const changed = saveFollowThrough({
+      notice: "fields",
+      report: { fields: [{ name: "City", status: "changed", detail: "couldn't draw these characters: 東京" }] },
+    });
+    assert.deepEqual(changed, { reload: true, markClean: true, allowClose: false });
+    assert.deepEqual(saveFollowThrough({ notice: "fields", report: { fields: [{ name: "City", status: "written" }] } }), {
+      reload: true,
+      markClean: true,
+      allowClose: true,
+    });
+    assert.equal(saveFollowThrough({ notice: "picture-failed", report: { fields: [] } }).allowClose, false);
+    const unlocked = saveFollowThrough({
+      notice: "locked-fields",
+      report: { fields: [{ name: "City", status: "skipped", detail: "couldn't edit this field" }] },
+    });
+    assert.deepEqual(unlocked, { reload: false, markClean: false, allowClose: false });
     assert.equal(releasedCopyName("Contract.pdf", false), "Contract (unlocked).pdf");
     assert.equal(releasedCopyName("Contract.PDF", true), "Contract (flattened).pdf");
     assert.equal(releasedCopyName("notes", false), "notes (unlocked).pdf");

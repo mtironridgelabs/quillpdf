@@ -543,8 +543,12 @@ fn pdf_file_name(path: &Path) -> Result<&std::ffi::OsStr, String> {
     Ok(name)
 }
 
+/// Windows treats the name before the first dot as the device name, and ignores
+/// trailing spaces and dots. `con.pdf` and `con.backup.pdf` are both `con`.
 fn is_reserved_windows_name(name: &str) -> bool {
-    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    let trimmed = name.trim().trim_end_matches([' ', '.']);
+    let stem = trimmed.split_once('.').map(|(stem, _)| stem).unwrap_or(trimmed);
+    let stem = stem.trim().trim_end_matches([' ', '.']);
     matches!(
         stem.to_ascii_lowercase().as_str(),
         "con"
@@ -651,12 +655,18 @@ struct LockedField {
     value: String,
 }
 
+#[derive(serde::Serialize)]
+struct FilledPdf {
+    base64: String,
+    fields: Vec<pdfium_fill::FieldReport>,
+}
+
 #[tauri::command]
 fn fill_locked_form(
     app: AppHandle,
     base64: String,
     fields: Vec<LockedField>,
-) -> Result<String, String> {
+) -> Result<FilledPdf, String> {
     let bytes = decode_pdf_bytes(&base64)?;
     let library = pdfium_library(&app)?;
     let writes: Vec<pdfium_fill::FieldWrite> = fields
@@ -668,7 +678,10 @@ fn fill_locked_form(
         })
         .collect();
     let saved = pdfium_fill::fill_locked_form(&library, &bytes, &writes)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(saved))
+    Ok(FilledPdf {
+        base64: base64::engine::general_purpose::STANDARD.encode(saved.bytes),
+        fields: saved.fields,
+    })
 }
 
 #[tauri::command]
@@ -677,7 +690,7 @@ fn release_locked_form(
     base64: String,
     fields: Vec<LockedField>,
     flatten: bool,
-) -> Result<String, String> {
+) -> Result<FilledPdf, String> {
     let bytes = decode_pdf_bytes(&base64)?;
     let library = pdfium_library(&app)?;
     let writes: Vec<pdfium_fill::FieldWrite> = fields
@@ -689,7 +702,10 @@ fn release_locked_form(
         })
         .collect();
     let saved = pdfium_fill::release_locked_form(&library, &bytes, &writes, flatten)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(saved))
+    Ok(FilledPdf {
+        base64: base64::engine::general_purpose::STANDARD.encode(saved.bytes),
+        fields: saved.fields,
+    })
 }
 
 fn pdfium_library(app: &AppHandle) -> Result<PathBuf, String> {
@@ -774,8 +790,8 @@ pub fn run() {
 mod tests {
     use super::{
         check_encoded_len, commit_pdf_copy, decode_pdf_bytes, is_network_or_device_path,
-        local_pdf_destination, max_base64_chars, pdf_from_arg, remember_open, suggested_pdf_name,
-        write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
+        is_reserved_windows_name, local_pdf_destination, max_base64_chars, pdf_from_arg, remember_open,
+        suggested_pdf_name, write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
     };
     use base64::Engine;
     use std::fs;
@@ -811,6 +827,27 @@ mod tests {
         assert_eq!(suggested_pdf_name("report.PDF"), "report.PDF");
         assert_eq!(suggested_pdf_name(""), "document.pdf");
         assert_eq!(suggested_pdf_name("nul"), "document-nul.pdf");
+        assert_eq!(suggested_pdf_name("con.pdf"), "document-con.pdf");
+        assert_eq!(suggested_pdf_name("con.backup.pdf"), "document-con.backup.pdf");
+        assert_eq!(suggested_pdf_name("con.backup"), "document-con.backup.pdf");
+    }
+
+    #[test]
+    fn reserved_windows_names_use_the_stem_before_the_first_dot() {
+        assert!(is_reserved_windows_name("con.pdf"));
+        assert!(is_reserved_windows_name("CON.PDF"));
+        assert!(is_reserved_windows_name("con.backup.pdf"));
+        assert!(is_reserved_windows_name("CON.BACKUP.PDF"));
+        assert!(is_reserved_windows_name("aux.pdf"));
+        assert!(is_reserved_windows_name("com1.pdf"));
+        assert!(is_reserved_windows_name("lpt1.pdf"));
+        assert!(is_reserved_windows_name("nul"));
+        assert!(is_reserved_windows_name("nul."));
+        assert!(is_reserved_windows_name("con .pdf"));
+        assert!(is_reserved_windows_name("con."));
+        assert!(!is_reserved_windows_name("file.con.pdf"));
+        assert!(!is_reserved_windows_name("document.pdf"));
+        assert!(!is_reserved_windows_name("backup.con.pdf"));
     }
 
     #[test]
@@ -846,6 +883,8 @@ mod tests {
         assert!(local_pdf_destination(&folder.join("..").join("a.pdf")).is_err());
         assert!(local_pdf_destination(&folder.join("notes.txt")).is_err());
         assert!(local_pdf_destination(&folder.join("nul.pdf")).is_err());
+        assert!(local_pdf_destination(&folder.join("con.pdf")).is_err());
+        assert!(local_pdf_destination(&folder.join("con.backup.pdf")).is_err());
     }
 
     #[cfg(unix)]

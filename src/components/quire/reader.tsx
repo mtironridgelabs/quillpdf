@@ -50,8 +50,9 @@ import {
   type PageChange,
   type PageDestinations,
 } from "@/lib/page-answers";
+import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
 import { fieldsFromValues } from "@/lib/raster-fill";
-import { buildSavedCopy } from "@/lib/save-copy";
+import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
 import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
 import { openPdfDocument } from "@/lib/pdfjs-client";
 import {
@@ -87,6 +88,12 @@ type AnswerCarry = {
 type AnswerDrop = { pages: number[]; indices: number[]; atPage: number; epoch: number };
 
 const icon = { size: 18, strokeWidth: 1.75 } as const;
+
+function announceSave(saved: SavedCopy) {
+  const message = savedCopyMessage(saved.notice, saved.detail, saved.report);
+  if (hasPartialFill(saved.report) || saved.notice === "picture-failed") toast.warning(message);
+  else toast.success(message);
+}
 
 async function fieldAnchors(pdf: PDFDocumentProxy): Promise<FieldAnchor[]> {
   const anchors: FieldAnchor[] = [];
@@ -455,7 +462,7 @@ export function Reader() {
   const saveCopy = useCallback(async () => {
     const bytes = bytesRef.current;
     const pdf = pdfRef.current;
-    if (!bytes || !pdf || busyRef.current) return false;
+    if (!bytes || !pdf || busyRef.current) return "no";
     busyRef.current = true;
     setBusy(true);
     try {
@@ -475,20 +482,23 @@ export function Reader() {
           }),
         fillLocked: desktopShell ? fillLockedForm : undefined,
       });
-      if (!saved) return false;
+      if (!saved) return "no";
       const wrote = await deliverBytes(saved.bytes, nameRef.current);
-      if (!wrote) return false;
+      if (!wrote) return "no";
+      const follow = saveFollowThrough({ notice: saved.notice, report: saved.report });
       dropEpoch.current += 1;
       setAnswerDrop(null);
-      past.current = [];
-      setCanUndo(false);
-      if (saved.bytes !== bytes) await show(nameRef.current, saved.bytes, pageRef.current);
-      setDirty(false);
-      toast.success(savedCopyMessage(saved.notice, saved.detail));
-      return true;
+      if (follow.markClean) {
+        past.current = [];
+        setCanUndo(false);
+      }
+      if (follow.reload && saved.bytes !== bytes) await show(nameRef.current, saved.bytes, pageRef.current);
+      if (follow.markClean) setDirty(false);
+      announceSave(saved);
+      return follow.allowClose ? "saved" : "partial";
     } catch (error) {
       toast.error(shownError(error, "Couldn't save a copy."));
-      return false;
+      return "no";
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -589,30 +599,36 @@ export function Reader() {
           flatten,
         );
         const suggested = releasedCopyName(nameRef.current, flatten);
-        const path = await savePdfWithDialog(released, suggested);
+        const path = await savePdfWithDialog(released.bytes, suggested);
         if (!path) return;
         const savedName = path.split(/[/\\]/).pop() || suggested;
-        past.current = [];
-        setCanUndo(false);
-        setDirty(false);
+        const follow = saveFollowThrough({ notice: "locked-fields", report: released.report });
+        if (follow.markClean) {
+          past.current = [];
+          setCanUndo(false);
+        }
         setPageLock(false);
-        const shown = await show(savedName, released, pageRef.current);
-        if (shown) {
-          try {
-            await rememberOpen(path);
-          } catch (error) {
-            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+        if (follow.reload) {
+          const shown = await show(savedName, released.bytes, pageRef.current);
+          if (shown) {
+            try {
+              await rememberOpen(path);
+            } catch (error) {
+              toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+            }
+          }
+          if (lockedRef.current) {
+            toast.error("Quill saved the copy, but the lock is still on it.");
+            return;
           }
         }
-        if (lockedRef.current) {
-          toast.error("Quill saved the copy, but the lock is still on it.");
-          return;
-        }
-        toast.success(
-          flatten
-            ? "Saved a flattened copy. The form is gone, and you can change the pages now."
-            : "Saved an unlocked copy. The fields stay fillable, and you can change the pages now.",
-        );
+        if (follow.markClean) setDirty(false);
+        const base = flatten
+          ? "Saved a flattened copy. The form is gone, and you can change the pages now."
+          : "Saved an unlocked copy. The fields stay fillable, and you can change the pages now.";
+        const partial = partialFillClause(released.report);
+        if (partial) toast.warning(`${base} ${partial}`);
+        else toast.success(base);
       } catch (error) {
         toast.error(shownError(error, "Quill couldn't save that copy."));
       } finally {
@@ -752,7 +768,11 @@ export function Reader() {
         return;
       }
       void saveCopy().then((saved) => {
-        if (saved) done();
+        if (saved === "saved") done();
+        else if (saved === "partial") {
+          leavingRef.current = false;
+          setLeaving(false);
+        }
       });
     },
     [closeDoc, saveCopy],

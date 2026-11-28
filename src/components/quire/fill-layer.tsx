@@ -4,10 +4,15 @@ import { NOTE_HEIGHT, NOTE_SIZE, noteBox } from "@/lib/pdf-fill";
 
 export type PageNote = { id: string; page: number; x: number; y: number; text: string; width?: number; height?: number };
 
+type FieldOption = { exportValue: string; displayValue: string };
+
 type Widget = {
   id: string;
-  kind: "text" | "checkbox";
+  name: string;
+  kind: "text" | "checkbox" | "radio" | "dropdown" | "optionlist";
   value: string;
+  exportValue: string;
+  options: FieldOption[];
   left: number;
   top: number;
   width: number;
@@ -57,14 +62,36 @@ export function FillLayer({
       if (cancelled) return;
       const next: Widget[] = [];
       for (const annot of annots) {
-        if (annot.subtype !== "Widget") continue;
-        const kind = annot.checkBox ? "checkbox" : annot.fieldType === "Tx" ? "text" : null;
+        if (annot.subtype !== "Widget" || annot.pushButton) continue;
+        const kind = annot.checkBox
+          ? "checkbox"
+          : annot.radioButton
+            ? "radio"
+            : annot.fieldType === "Tx"
+              ? "text"
+              : annot.fieldType === "Ch"
+                ? annot.combo
+                  ? "dropdown"
+                  : "optionlist"
+                : null;
         if (!kind || !annot.rect) continue;
         const [x1, y1, x2, y2] = viewport.convertToViewportRectangle(annot.rect);
+        const options = Array.isArray(annot.options)
+          ? annot.options
+              .filter((option: { exportValue?: unknown }) => option && typeof option.exportValue === "string")
+              .map((option: { exportValue?: unknown; displayValue?: unknown }) => ({
+                exportValue: String(option.exportValue),
+                displayValue: String(option.displayValue ?? option.exportValue),
+              }))
+          : [];
+        const rawValue = Array.isArray(annot.fieldValue) ? annot.fieldValue[0] : annot.fieldValue;
         next.push({
           id: String(annot.id ?? ""),
+          name: typeof annot.fieldName === "string" ? annot.fieldName : "",
           kind,
-          value: String(annot.fieldValue ?? ""),
+          value: rawValue == null ? "" : String(rawValue),
+          exportValue: String(annot.buttonValue ?? annot.exportValue ?? "Yes"),
+          options,
           left: Math.min(x1, x2),
           top: Math.min(y1, y2),
           width: Math.max(8, Math.abs(x2 - x1)),
@@ -104,10 +131,28 @@ export function FillLayer({
       }}
     >
       {widgets.map((widget) => {
-        const value = values[widget.id] ?? widget.value;
+        const radioChoice = widget.kind === "radio" ? values[`\0radio:${widget.name}`] : undefined;
+        const value =
+          radioChoice !== undefined
+            ? radioChoice === widget.exportValue
+              ? widget.exportValue
+              : "Off"
+            : (values[widget.id] ?? widget.value);
         const fontSize = Math.min(widget.height * 0.72, NOTE_SIZE * scale);
-        if (widget.kind === "checkbox") {
-          const on = Boolean(value) && value !== "Off";
+        if (widget.kind === "checkbox" || widget.kind === "radio") {
+          const on = widget.kind === "radio" ? Boolean(value) && value === widget.exportValue : Boolean(value) && value !== "Off";
+          const mark = widget.kind === "radio" ? "●" : "✓";
+          const choose = () => {
+            if (widget.kind === "checkbox") {
+              onValue(widget.id, on ? "Off" : "Yes");
+              return;
+            }
+            for (const sibling of widgets) {
+              if (sibling.kind !== "radio" || sibling.name !== widget.name) continue;
+              onValue(sibling.id, sibling.id === widget.id ? sibling.exportValue : "Off");
+            }
+            onValue(`\0radio:${widget.name}`, widget.exportValue);
+          };
           if (!editing) {
             return (
               <div
@@ -117,7 +162,7 @@ export function FillLayer({
                 style={{ left: widget.left, top: widget.top, width: widget.width, height: widget.height }}
                 aria-hidden="true"
               >
-                {on ? "✓" : ""}
+                {on ? mark : ""}
               </div>
             );
           }
@@ -129,11 +174,45 @@ export function FillLayer({
               data-on={on || undefined}
               style={{ left: widget.left, top: widget.top, width: widget.width, height: widget.height }}
               aria-pressed={on}
-              aria-label="Checkbox"
-              onClick={() => onValue(widget.id, on ? "Off" : "Yes")}
+              aria-label={widget.kind === "radio" ? widget.name || "Radio" : "Checkbox"}
+              onClick={choose}
             >
-              {on ? "✓" : ""}
+              {on ? mark : ""}
             </button>
+          );
+        }
+        if (widget.kind === "dropdown" || widget.kind === "optionlist") {
+          const known = widget.options.some((option) => option.exportValue === value);
+          const options = value && !known ? [{ exportValue: value, displayValue: value }, ...widget.options] : widget.options;
+          const label = options.find((option) => option.exportValue === value)?.displayValue ?? value;
+          if (!editing) {
+            return (
+              <div
+                key={widget.id}
+                className="q-field"
+                style={{ left: widget.left, top: widget.top, width: widget.width, height: widget.height, fontSize }}
+                aria-hidden="true"
+              >
+                {label}
+              </div>
+            );
+          }
+          return (
+            <select
+              key={widget.id}
+              className="q-field"
+              style={{ left: widget.left, top: widget.top, width: widget.width, height: widget.height, fontSize }}
+              value={value}
+              aria-label={widget.name || "Dropdown"}
+              onChange={(event) => onValue(widget.id, event.target.value)}
+            >
+              <option value=""> </option>
+              {options.map((option) => (
+                <option key={option.exportValue} value={option.exportValue}>
+                  {option.displayValue}
+                </option>
+              ))}
+            </select>
           );
         }
         return (

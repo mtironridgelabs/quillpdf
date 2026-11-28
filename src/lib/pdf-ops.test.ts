@@ -136,11 +136,13 @@ describe("pdf page desk", () => {
     const name = fields.createTextField("Client.Name");
     name.addToPage(page, { x: 72, y: 700, width: 160, height: 24 });
     const bytes = await form.save();
-    const filled = await applyFill(
-      bytes,
-      [{ name: "Client.Name", kind: "text", value: "Ada", page: 1, rect: [72, 700, 232, 724] }],
-      [{ page: 1, x: 72, y: 640, text: "Bank note", size: 11 }],
-    );
+    const filled = (
+      await applyFill(
+        bytes,
+        [{ name: "Client.Name", kind: "text", value: "Ada", page: 1, rect: [72, 700, 232, 724] }],
+        [{ page: 1, x: 72, y: 640, text: "Bank note", size: 11 }],
+      )
+    ).bytes;
     const doc = await PDFDocument.load(filled);
     const saved = doc.getForm();
     assert.equal(saved.getTextField("Client.Name").getText(), "Ada");
@@ -148,11 +150,13 @@ describe("pdf page desk", () => {
     assert.ok(note);
     assert.equal(saved.getTextField(note.getName()).getText(), "Bank note");
 
-    const again = await applyFill(
-      filled,
-      [{ name: "Client.Name", kind: "text", value: "Bea", page: 1, rect: [72, 700, 232, 724] }],
-      [],
-    );
+    const again = (
+      await applyFill(
+        filled,
+        [{ name: "Client.Name", kind: "text", value: "Bea", page: 1, rect: [72, 700, 232, 724] }],
+        [],
+      )
+    ).bytes;
     const next = await PDFDocument.load(again);
     assert.equal(next.getForm().getTextField("Client.Name").getText(), "Bea");
     assert.equal(next.getForm().getFields().length, 2);

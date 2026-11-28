@@ -1,4 +1,6 @@
-import { base64ToBytes, bytesToBase64 } from "@/lib/desktop-bytes";
+import { base64ToBytes, bytesToBase64 } from "./desktop-bytes.ts";
+import { type FillReport, type FillResult, type FillStatus } from "./fill-report.ts";
+import { invokeMessage } from "./invoke-message.ts";
 
 /**
  * True only for `npm run build:desktop` / `dev:desktop`. The web build replaces
@@ -63,19 +65,44 @@ export async function listenForOpenedPdfs(
   });
 }
 
+type FilledPdf = {
+  base64: string;
+  fields?: Array<{ name?: string; status?: string; detail?: string }>;
+};
+
+function fillStatus(status: string | undefined): FillStatus {
+  if (status === "written" || status === "skipped" || status === "changed") return status;
+  return "skipped";
+}
+
+function filledResult(payload: FilledPdf): FillResult {
+  const report: FillReport = {
+    fields: (payload.fields ?? []).map((field) => ({
+      name: field.name?.trim() || "Unnamed field",
+      status: fillStatus(field.status),
+      detail: field.detail?.trim() || undefined,
+    })),
+  };
+  return { bytes: base64ToBytes(payload.base64), report };
+}
+
 /** Keep the fields on an owner-locked PDF. The Windows app does this. The browser cannot. */
 export async function fillLockedForm(
   bytes: Uint8Array,
   fields: Array<{ name: string; kind: string; value: string }>,
-): Promise<Uint8Array> {
+): Promise<FillResult> {
   if (!desktopShell)
     throw new Error("Keeping a locked form editable is only available in the Windows app.");
   const { invoke } = await import("@tauri-apps/api/core");
-  const base64 = await invoke<string>("fill_locked_form", {
-    base64: bytesToBase64(bytes),
-    fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
-  });
-  return base64ToBytes(base64);
+  try {
+    const payload = await invoke<FilledPdf>("fill_locked_form", {
+      base64: bytesToBase64(bytes),
+      fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
+    });
+    return filledResult(payload);
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't fill this locked form."));
+  }
 }
 
 /** Drop an owner lock. Flatten paints the fields onto the pages first. Windows only. */
@@ -83,15 +110,19 @@ export async function releaseLockedForm(
   bytes: Uint8Array,
   fields: Array<{ name: string; kind: string; value: string }>,
   flatten: boolean,
-): Promise<Uint8Array> {
+): Promise<FillResult> {
   if (!desktopShell) throw new Error("Removing a lock is only available in the Windows app.");
   const { invoke } = await import("@tauri-apps/api/core");
-  const base64 = await invoke<string>("release_locked_form", {
-    base64: bytesToBase64(bytes),
-    fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
-    flatten,
-  });
-  return base64ToBytes(base64);
+  try {
+    const payload = await invoke<FilledPdf>("release_locked_form", {
+      base64: bytesToBase64(bytes),
+      fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
+      flatten,
+    });
+    return filledResult(payload);
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't save that copy."));
+  }
 }
 
 /** Close the window without asking again. Used after the unsaved-changes dialog. */
@@ -140,16 +171,6 @@ export async function savePdfWithDialog(
       invokeMessage(error, "Couldn't save the PDF. The file you chose was not changed."),
     );
   }
-}
-
-function invokeMessage(error: unknown, fallback: string): string {
-  if (typeof error === "string" && error.trim()) return error.trim();
-  if (error instanceof Error && error.message.trim()) return error.message.trim();
-  if (error && typeof error === "object" && "message" in error) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string" && message.trim()) return message.trim();
-  }
-  return fallback;
 }
 
 export async function openDefaultApps(): Promise<void> {

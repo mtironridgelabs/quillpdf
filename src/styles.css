@@ -670,6 +670,11 @@ body:has(.q-overlay) .q-fill {
   background: color-mix(in srgb, var(--color-forest) 16%, transparent);
 }
 
+select.q-field {
+  padding-right: 2px;
+  background: color-mix(in srgb, var(--color-paper) 88%, transparent);
+}
+
 .q-note {
   position: absolute;
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-forest) 45%, transparent);

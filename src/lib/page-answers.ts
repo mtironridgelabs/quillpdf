@@ -144,6 +144,9 @@ export function remapAnswers(
     used.add(best);
     result[best.id] = values[widget.id] ?? "";
   }
+  for (const [key, value] of Object.entries(values)) {
+    if (key.startsWith("\0")) result[key] = value ?? "";
+  }
   return result;
 }
 

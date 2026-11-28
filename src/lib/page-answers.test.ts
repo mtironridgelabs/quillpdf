@@ -312,4 +312,18 @@ describe("page answer map", () => {
       { a2: "left", b2: "right" },
     );
   });
+
+  it("keeps the chosen radio when the page is remapped", () => {
+    const before = [box("4R", "Plan", 1), box("5R", "Plan", 1, 120)];
+    const after = [box("8R", "Plan", 1), box("9R", "Plan", 1, 120)];
+    const mapped = remapAnswers(
+      before,
+      after,
+      { "4R": "Off", "5R": "1", "\0radio:Plan": "1" },
+      destinationsFor(1, { kind: "rotate" }),
+    );
+    assert.equal(mapped["8R"], "Off");
+    assert.equal(mapped["9R"], "1");
+    assert.equal(mapped["\0radio:Plan"], "1");
+  });
 });
