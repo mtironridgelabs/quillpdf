@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { describe, it } from "node:test";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import {
+  decodePDFRawStream,
+  PDFDocument,
+  PDFHexString,
+  PDFRawStream,
+  PDFString,
+  StandardFonts,
+  type PDFDropdown,
+  type PDFOptionList,
+} from "pdf-lib";
 import { applyFill, type StampField } from "./pdf-fill.ts";
-
-const require = createRequire(import.meta.url);
-const PDFString = require("pdf-lib/cjs/core/objects/PDFString.js").default as {
-  of(value: string): unknown;
-};
-const PDFHexString = require("pdf-lib/cjs/core/objects/PDFHexString.js").default as {
-  fromText(value: string): unknown;
-};
 
 const textField = (name: string, value: string): StampField => ({
   name,
@@ -19,6 +19,26 @@ const textField = (name: string, value: string): StampField => ({
   page: 1,
   rect: [72, 700, 232, 724],
 });
+
+function appearanceText(field: PDFDropdown | PDFOptionList) {
+  const normal = field.acroField.getWidgets()[0]?.getAppearances()?.normal;
+  if (!normal) return "";
+  let bytes: Uint8Array | undefined;
+  if ("getUnencodedContents" in normal && typeof normal.getUnencodedContents === "function") {
+    bytes = (normal.getUnencodedContents as () => Uint8Array)();
+  } else if (normal instanceof PDFRawStream) bytes = decodePDFRawStream(normal).decode();
+  if (!bytes) return "";
+  const raw = Buffer.from(bytes).toString("latin1");
+  const parts: string[] = [raw];
+  for (const match of raw.matchAll(/\((?:\\.|[^\\)])*\)/g)) {
+    parts.push(match[0].slice(1, -1).replace(/\\([()\\])/g, "$1"));
+  }
+  for (const match of raw.matchAll(/<([0-9A-Fa-f\s]+)>/g)) {
+    const hex = match[1].replace(/\s/g, "");
+    if (hex.length >= 2 && hex.length % 2 === 0) parts.push(Buffer.from(hex, "hex").toString("latin1"));
+  }
+  return parts.join("\n");
+}
 
 async function textForm(name: string, value: string) {
   const doc = await PDFDocument.create();
@@ -254,7 +274,10 @@ describe("pdf fill", () => {
       { name: "Size", kind: "optionlist", value: "Small", page: 1, rect: [72, 460, 212, 508] },
     ], []);
     let saved = await PDFDocument.load(byLabel.bytes);
-    assert.deepEqual(saved.getForm().getDropdown("Color").getSelected(), ["b"]);
+    const savedColor = saved.getForm().getDropdown("Color");
+    assert.deepEqual(savedColor.getSelected(), ["b"]);
+    assert.equal(savedColor.isEditable(), false);
+    assert.equal(appearanceText(savedColor).includes("Blue"), true);
     assert.deepEqual(saved.getForm().getOptionList("Size").getSelected(), ["s"]);
     assert.equal(byLabel.report.fields.every((field) => field.status === "written"), true);
 
@@ -263,7 +286,10 @@ describe("pdf fill", () => {
       { name: "Size", kind: "optionlist", value: "l", page: 1, rect: [72, 460, 212, 508] },
     ], []);
     saved = await PDFDocument.load(byExport.bytes);
-    assert.deepEqual(saved.getForm().getDropdown("Color").getSelected(), ["r"]);
+    const exported = saved.getForm().getDropdown("Color");
+    assert.deepEqual(exported.getSelected(), ["r"]);
+    assert.equal(exported.isEditable(), false);
+    assert.equal(appearanceText(exported).includes("Red"), true);
     assert.deepEqual(saved.getForm().getOptionList("Size").getSelected(), ["l"]);
   });
 
@@ -280,15 +306,101 @@ describe("pdf fill", () => {
       { value: PDFHexString.fromText("r"), display: PDFHexString.fromText("Red") },
       { value: PDFHexString.fromText("jp"), display: PDFHexString.fromText("東京") },
     ]);
+    color.select("Red");
+    color.updateAppearances(font);
     const filled = await applyFill(await doc.save(), [
       { name: "Color", kind: "dropdown", value: "東京", page: 1, rect: [72, 540, 212, 564] },
     ], []);
     const saved = await PDFDocument.load(filled.bytes);
-    assert.deepEqual(saved.getForm().getDropdown("Color").getSelected(), ["jp"]);
+    const dropdown = saved.getForm().getDropdown("Color");
+    assert.deepEqual(dropdown.getSelected(), ["jp"]);
+    assert.equal(dropdown.isEditable(), false);
+    assert.equal(appearanceText(dropdown).includes("Red"), false);
     const detail = filled.report.fields[0]?.detail ?? "";
     assert.equal(filled.report.fields[0]?.status, "changed");
     assert.match(detail, /on-page text could not be updated/);
     assert.equal(detail.includes("couldn't draw these characters"), false);
+  });
+
+  it("paints a mixed-script choice from its drawable letters and keeps a fixed dropdown fixed", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const color = doc.getForm().createDropdown("Color");
+    color.addToPage(page, { x: 72, y: 540, width: 140, height: 24, font });
+    const acro = color.acroField as { setOptions(options: { value: unknown; display: unknown }[]): void };
+    acro.setOptions([
+      { value: PDFHexString.fromText("r"), display: PDFHexString.fromText("Red") },
+      { value: PDFHexString.fromText("tky"), display: PDFHexString.fromText("Tokyo 東京") },
+    ]);
+    color.select("Red");
+    color.updateAppearances(font);
+    assert.equal(color.isEditable(), false);
+    const filled = await applyFill(await doc.save(), [
+      { name: "Color", kind: "dropdown", value: "Tokyo 東京", page: 1, rect: [72, 540, 212, 564] },
+    ], []);
+    const saved = await PDFDocument.load(filled.bytes);
+    const dropdown = saved.getForm().getDropdown("Color");
+    const shown = appearanceText(dropdown);
+    assert.deepEqual(dropdown.getSelected(), ["tky"]);
+    assert.equal(dropdown.getOptions().includes("Tokyo 東京"), true);
+    assert.equal(dropdown.isEditable(), false);
+    assert.equal(shown.includes("Tokyo"), true);
+    assert.equal(shown.includes("Red"), false);
+    assert.equal(filled.report.fields[0]?.status, "changed");
+    assert.match(filled.report.fields[0]?.detail ?? "", /on-page text could not be updated/);
+    assert.equal((filled.report.fields[0]?.detail ?? "").includes("couldn't draw these characters"), false);
+  });
+
+  it("selects a mixed-script list option instead of a stripped prefix", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const color = doc.getForm().createOptionList("Color");
+    color.addToPage(page, { x: 72, y: 460, width: 140, height: 48, font });
+    const acro = color.acroField as { setOptions(options: { value: unknown; display: unknown }[]): void };
+    acro.setOptions([
+      { value: PDFHexString.fromText("r"), display: PDFHexString.fromText("Red") },
+      { value: PDFHexString.fromText("tky"), display: PDFHexString.fromText("Tokyo 東京") },
+    ]);
+    color.select("Red");
+    const filled = await applyFill(await doc.save({ updateFieldAppearances: false }), [
+      { name: "Color", kind: "optionlist", value: "Tokyo 東京", page: 1, rect: [72, 460, 212, 508] },
+    ], []);
+    const saved = await PDFDocument.load(filled.bytes);
+    const list = saved.getForm().getOptionList("Color");
+    const shown = appearanceText(list);
+    assert.deepEqual(list.getSelected(), ["tky"]);
+    assert.equal(list.getOptions().includes("Tokyo 東京"), true);
+    assert.equal(shown.includes("Tokyo"), true);
+    assert.equal(filled.report.fields[0]?.status, "changed");
+    assert.match(filled.report.fields[0]?.detail ?? "", /on-page text could not be updated/);
+  });
+
+  it("leaves an invalid choice and its appearance untouched", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const color = doc.getForm().createOptionList("Color");
+    color.addToPage(page, { x: 72, y: 460, width: 140, height: 48, font });
+    const acro = color.acroField as { setOptions(options: { value: unknown; display: unknown }[]): void };
+    acro.setOptions([
+      { value: PDFHexString.fromText("r"), display: PDFHexString.fromText("Red") },
+      { value: PDFHexString.fromText("b"), display: PDFHexString.fromText("Blue") },
+    ]);
+    color.select("Red");
+    color.updateAppearances(font);
+    const before = appearanceText(color);
+    assert.equal(before.includes("Red"), true);
+    const filled = await applyFill(await doc.save(), [
+      { name: "Color", kind: "optionlist", value: "東京", page: 1, rect: [72, 460, 212, 508] },
+    ], []);
+    const saved = await PDFDocument.load(filled.bytes);
+    const list = saved.getForm().getOptionList("Color");
+    assert.deepEqual(list.getSelected(), ["Red"]);
+    assert.equal(appearanceText(list).includes("Red"), true);
+    assert.equal(filled.report.fields[0]?.status, "skipped");
+    assert.match(filled.report.fields[0]?.detail ?? "", /isn't on the form/);
   });
 
   it("reports a tab or form feed instead of failing the save", async () => {

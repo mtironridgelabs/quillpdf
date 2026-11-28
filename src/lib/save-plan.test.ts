@@ -74,6 +74,11 @@ describe("locked form save", () => {
       allowClose: true,
     });
     assert.equal(saveFollowThrough({ notice: "picture-failed", report: { fields: [] } }).allowClose, false);
+    const unlocked = saveFollowThrough({
+      notice: "locked-fields",
+      report: { fields: [{ name: "City", status: "skipped", detail: "couldn't edit this field" }] },
+    });
+    assert.deepEqual(unlocked, { reload: false, markClean: false, allowClose: false });
     assert.equal(releasedCopyName("Contract.pdf", false), "Contract (unlocked).pdf");
     assert.equal(releasedCopyName("Contract.PDF", true), "Contract (flattened).pdf");
     assert.equal(releasedCopyName("notes", false), "notes (unlocked).pdf");

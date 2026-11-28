@@ -602,22 +602,27 @@ export function Reader() {
         const path = await savePdfWithDialog(released.bytes, suggested);
         if (!path) return;
         const savedName = path.split(/[/\\]/).pop() || suggested;
-        past.current = [];
-        setCanUndo(false);
-        setDirty(false);
+        const follow = saveFollowThrough({ notice: "locked-fields", report: released.report });
+        if (follow.markClean) {
+          past.current = [];
+          setCanUndo(false);
+        }
         setPageLock(false);
-        const shown = await show(savedName, released.bytes, pageRef.current);
-        if (shown) {
-          try {
-            await rememberOpen(path);
-          } catch (error) {
-            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+        if (follow.reload) {
+          const shown = await show(savedName, released.bytes, pageRef.current);
+          if (shown) {
+            try {
+              await rememberOpen(path);
+            } catch (error) {
+              toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+            }
+          }
+          if (lockedRef.current) {
+            toast.error("Quill saved the copy, but the lock is still on it.");
+            return;
           }
         }
-        if (lockedRef.current) {
-          toast.error("Quill saved the copy, but the lock is still on it.");
-          return;
-        }
+        if (follow.markClean) setDirty(false);
         const base = flatten
           ? "Saved a flattened copy. The form is gone, and you can change the pages now."
           : "Saved an unlocked copy. The fields stay fillable, and you can change the pages now.";

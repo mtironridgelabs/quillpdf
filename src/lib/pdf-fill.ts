@@ -1,5 +1,4 @@
-import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFForm, type PDFRadioGroup } from "pdf-lib";
-import PDFHexString from "pdf-lib/cjs/core/objects/PDFHexString.js";
+import { PDFDocument, PDFHexString, StandardFonts, rgb, type PDFFont, type PDFForm, type PDFRadioGroup } from "pdf-lib";
 import { type FillFieldReport, type FillReport, type FillResult } from "./fill-report.ts";
 
 export const NOTE_SIZE = 11;
@@ -196,10 +195,15 @@ type ChoiceOption = { exportValue: string; display: string };
 type ChoiceField = {
   acroField: {
     getOptions?: () => { value: { decodeText(): string }; display?: { decodeText(): string } }[];
+    setOptions?: (options: { value: unknown; display?: unknown }[]) => void;
+    setValues?: (values: unknown[]) => void;
   };
   select(value: string): void;
   clear(): void;
   updateAppearances(font: PDFFont): void;
+  isEditable?: () => boolean;
+  enableEditing?: () => void;
+  disableEditing?: () => void;
 };
 
 const CHOICE_APPEARANCE = "the choice was saved, but its on-page text could not be updated";
@@ -238,66 +242,70 @@ function choiceOptions(field: ChoiceField): ChoiceOption[] {
 
 function resolveChoice(field: ChoiceField, value: string) {
   const match = choiceOptions(field).find((option) => option.exportValue === value || option.display === value);
-  if (!match) return { stored: value, shown: value };
-  return { stored: match.exportValue, shown: match.display };
+  if (!match) return { stored: value, shown: value, matched: false };
+  return { stored: match.exportValue, shown: match.display, matched: true };
 }
 
-function pdfText(value: string) {
-  const ctor = PDFHexString as unknown as {
-    fromText?: (text: string) => unknown;
-    default?: { fromText(text: string): unknown };
-  };
-  const fromText = ctor.fromText ?? ctor.default?.fromText;
-  if (!fromText) throw new Error("Quill couldn't write this choice.");
-  return fromText(value);
+/** Write a choice value. A fixed dropdown rejects an export that is not its label, so editing is turned on only for that write and then put back. */
+function writeChoiceValue(field: ChoiceField, value: string) {
+  const editable = field.isEditable?.() ?? false;
+  if (!editable) field.enableEditing?.();
+  try {
+    if (field.acroField.setValues) field.acroField.setValues([PDFHexString.fromText(value)]);
+    else field.select(value);
+  } finally {
+    if (editable) field.enableEditing?.();
+    else field.disableEditing?.();
+  }
 }
 
-/** Store the export value. A dropdown whose label differs has to allow that value. */
-function storeExport(field: ChoiceField, stored: string, shown: string) {
-  if (stored === shown) {
-    field.select(stored);
-    return;
-  }
-  (field as { enableEditing?: () => void }).enableEditing?.();
-  const acro = field.acroField as { setValues?: (values: unknown[]) => void };
-  if (!acro.setValues) {
-    field.select(stored);
-    return;
-  }
-  acro.setValues([pdfText(stored)]);
+function setChoiceOptions(field: ChoiceField, options: ChoiceOption[]) {
+  field.acroField.setOptions?.(
+    options.map((option) => ({
+      value: PDFHexString.fromText(option.exportValue),
+      display: PDFHexString.fromText(option.display),
+    })),
+  );
 }
 
 function paintChoice(field: ChoiceField, font: PDFFont, stored: string, shown: string) {
+  const editable = field.isEditable?.() ?? false;
+  const options = choiceOptions(field);
   const { visible, dropped } = drawableText(font, shown);
-  const paint = (text: string) => {
-    if (text) field.select(text);
-    else field.clear();
-    field.updateAppearances(font);
-  };
+  const drawn = dropped ? visible : shown;
+  const drawableOptions = options.map((option) => {
+    const text = drawableText(font, option.display);
+    return text.dropped ? { ...option, display: text.visible } : option;
+  });
+  const relabel = drawableOptions.some((option, index) => option.display !== options[index]?.display);
   try {
-    if (dropped) {
-      paint(visible);
-      storeExport(field, stored, shown);
-      return CHOICE_APPEARANCE;
+    // The list painter draws every label. Swap in the drawable text for that paint, then put the real labels back.
+    if (relabel) setChoiceOptions(field, drawableOptions);
+    if (!drawn) {
+      field.clear();
+      field.updateAppearances(font);
+    } else if (drawn !== stored) {
+      // The drawable prefix is not itself an option. Set it only long enough to bake the appearance.
+      writeChoiceValue(field, drawn);
+      field.updateAppearances(font);
+    } else {
+      writeChoiceValue(field, stored);
+      field.updateAppearances(font);
     }
-    if (shown !== stored) {
-      paint(shown);
-      storeExport(field, stored, shown);
-      return "";
-    }
-    storeExport(field, stored, shown);
-    field.updateAppearances(font);
-    return "";
+    writeChoiceValue(field, stored);
+    return dropped ? CHOICE_APPEARANCE : "";
   } catch (error) {
     if (!isEncodingError(error)) throw error;
     try {
-      field.clear();
-      field.updateAppearances(font);
+      writeChoiceValue(field, stored);
     } catch (again) {
       if (!isEncodingError(again)) throw again;
     }
-    storeExport(field, stored, shown);
     return CHOICE_APPEARANCE;
+  } finally {
+    if (relabel) setChoiceOptions(field, options);
+    if (editable) field.enableEditing?.();
+    else field.disableEditing?.();
   }
 }
 
@@ -308,8 +316,11 @@ function writeChoice(form: PDFForm, font: PDFFont, name: string, kind: "dropdown
     field.updateAppearances(font);
     return "";
   }
-  const { stored, shown } = resolveChoice(field, value);
-  return paintChoice(field, font, stored, shown);
+  const resolved = resolveChoice(field, value);
+  if (!resolved.matched) {
+    throw new TypeError(`option must be one of the choices, but was actually "${value}"`);
+  }
+  return paintChoice(field, font, resolved.stored, resolved.shown);
 }
 
 function chosenRadio(widgets: StampField[]) {
