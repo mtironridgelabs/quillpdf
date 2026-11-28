@@ -36,12 +36,14 @@ import {
 import { pageMove } from "@/lib/page-move";
 import { NOTE_HEIGHT, NOTE_SIZE, NOTE_WIDTH, type StampNote } from "@/lib/pdf-fill";
 import {
+  confirmStillApplies,
   destinationsFor,
   dirtyAfterPageUndo,
   isPageUndo,
   pagesLosingAnswers,
   remapAnswers,
   remapNotes,
+  removeConfirmCopy,
   restoreAnswers,
   restoreNotes,
   type FieldAnchor,
@@ -81,7 +83,7 @@ type AnswerCarry = {
   notes: HeldNote[];
   remap?: { anchors: FieldAnchor[]; destinations: PageDestinations };
 };
-type AnswerDrop = { pages: number[]; indices: number[]; atPage: number };
+type AnswerDrop = { pages: number[]; indices: number[]; atPage: number; epoch: number };
 
 const icon = { size: 18, strokeWidth: 1.75 } as const;
 
@@ -118,6 +120,9 @@ export function Reader() {
   const nameRef = useRef("document.pdf");
   const pdfRef = useRef<PDFDocumentProxy | null>(null);
   const genRef = useRef(0);
+  const sessionRef = useRef(0);
+  const dropEpoch = useRef(0);
+  const dialogRef = useRef(false);
   const past = useRef<PageSnapshot[]>([]);
   const pageRef = useRef(1);
   const anchor = useRef(0);
@@ -177,6 +182,8 @@ export function Reader() {
   placingRef.current = placing;
   fieldValuesRef.current = fieldValues;
   notesRef.current = notes;
+  dialogRef.current =
+    answerDrop !== null || leaving || pending !== null || askDefaultApps || lockedPrompt || pageLock || insertOpen;
   const numPages = doc?.pdf.numPages ?? 0;
 
   const goTo = useCallback((next: number) => {
@@ -185,6 +192,8 @@ export function Reader() {
   }, []);
 
   const show = useCallback(async (name: string, bytes: Uint8Array, atPage: number, carry?: AnswerCarry) => {
+    dropEpoch.current += 1;
+    setAnswerDrop(null);
     const generation = ++genRef.current;
     const pdf = await openPdfDocument(bytes);
     if (generation !== genRef.current) {
@@ -247,6 +256,9 @@ export function Reader() {
   const loadBytes = useCallback(
     async (name: string, bytes: Uint8Array) => {
       if (busyRef.current) return;
+      sessionRef.current += 1;
+      dropEpoch.current += 1;
+      setAnswerDrop(null);
       busyRef.current = true;
       setBusy(true);
       try {
@@ -297,6 +309,7 @@ export function Reader() {
         setPageLock(true);
         return false;
       }
+      const session = sessionRef.current;
       setAnswerDrop(null);
       busyRef.current = true;
       setBusy(true);
@@ -307,6 +320,7 @@ export function Reader() {
         const values = { ...fieldValuesRef.current };
         const notes = notesRef.current.map((note) => ({ ...note }));
         const next = await run(bytes);
+        if (session !== sessionRef.current) return false;
         const snapshot = { bytes, values, notes, anchors, destinations, dirty: dirtyBefore };
         past.current = [...past.current, snapshot].slice(-8);
         setCanUndo(true);
@@ -318,10 +332,11 @@ export function Reader() {
             remap: { anchors, destinations },
           });
         } catch (error) {
-          if (past.current.at(-1) === snapshot) past.current.pop();
-          setCanUndo(past.current.length > 0);
+          if (session === sessionRef.current && past.current.at(-1) === snapshot) past.current.pop();
+          if (session === sessionRef.current) setCanUndo(past.current.length > 0);
           throw error;
         }
+        if (session !== sessionRef.current) return false;
         if (!shown) {
           if (past.current.at(-1) === snapshot) past.current.pop();
           setCanUndo(past.current.length > 0);
@@ -330,6 +345,7 @@ export function Reader() {
         setDirty(true);
         return true;
       } catch (error) {
+        if (session !== sessionRef.current) return false;
         toast.error(error instanceof Error ? error.message : "That change didn't apply.");
         return false;
       } finally {
@@ -369,7 +385,7 @@ export function Reader() {
       losing = [];
     }
     if (losing.length > 0) {
-      setAnswerDrop({ pages: losing, indices, atPage });
+      setAnswerDrop({ pages: losing, indices, atPage, epoch: dropEpoch.current });
       return;
     }
     void edit((bytes) => removePages(bytes, indices), atPage, { kind: "remove", indices });
@@ -377,6 +393,7 @@ export function Reader() {
 
   const undo = useCallback(async () => {
     if (busyRef.current) return;
+    const session = sessionRef.current;
     const entry = past.current.pop();
     setCanUndo(past.current.length > 0);
     if (!entry) return;
@@ -385,8 +402,10 @@ export function Reader() {
     busyRef.current = true;
     setBusy(true);
     try {
+      if (session !== sessionRef.current) return;
       const currentCount = pdf?.numPages ?? 0;
       const currentAnchors = pdf ? await fieldAnchors(pdf) : [];
+      if (session !== sessionRef.current) return;
       const values = restoreAnswers(
         entry.values,
         entry.anchors,
@@ -396,14 +415,12 @@ export function Reader() {
         currentCount,
       );
       const notes = restoreNotes(notesRef.current, entry.notes, entry.destinations, currentCount);
+      if (session !== sessionRef.current) return;
       const shown = await show(nameRef.current, entry.bytes, pageRef.current, { values, notes });
-      if (!shown) {
-        if (!past.current.includes(entry)) past.current.push(entry);
-        setCanUndo(true);
-        return;
-      }
+      if (session !== sessionRef.current || !shown) return;
       setDirty(dirtyAfterPageUndo(values, entry.values, notes, entry.notes, entry.dirty, past.current.length > 0));
     } catch (error) {
+      if (session !== sessionRef.current) return;
       past.current.push(entry);
       setCanUndo(true);
       toast.error(error instanceof Error ? error.message : "Couldn't undo that.");
@@ -447,6 +464,8 @@ export function Reader() {
       if (!saved) return false;
       const wrote = await deliverBytes(saved.bytes, nameRef.current);
       if (!wrote) return false;
+      dropEpoch.current += 1;
+      setAnswerDrop(null);
       past.current = [];
       setCanUndo(false);
       if (saved.bytes !== bytes) await show(nameRef.current, saved.bytes, pageRef.current);
@@ -631,6 +650,9 @@ export function Reader() {
   }, []);
 
   const closeDoc = useCallback(() => {
+    sessionRef.current += 1;
+    dropEpoch.current += 1;
+    setAnswerDrop(null);
     genRef.current += 1;
     const previous = pdfRef.current;
     pdfRef.current = null;
@@ -694,6 +716,9 @@ export function Reader() {
         closeDoc();
       };
       if (action === "discard") {
+        sessionRef.current += 1;
+        dropEpoch.current += 1;
+        setAnswerDrop(null);
         done();
         return;
       }
@@ -865,7 +890,17 @@ export function Reader() {
         saveCopy();
         return;
       }
-      if (isPageUndo(event.key, meta, typing)) {
+      if (
+        isPageUndo({
+          key: event.key,
+          meta,
+          shift: event.shiftKey,
+          typing,
+          forms: fillingRef.current,
+          presenting: presentingRef.current,
+          dialog: dialogRef.current,
+        })
+      ) {
         event.preventDefault();
         void undo();
         return;
@@ -890,6 +925,10 @@ export function Reader() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [chosen, doc, edit, goTo, leaveFill, leavePresent, mode, numPages, printCurrent, saveCopy, undo]);
+
+  const confirmCopy = answerDrop
+    ? removeConfirmCopy(answerDrop.indices.length, pageListLabel(answerDrop.pages), answerDrop.pages.length)
+    : null;
 
   return (
     <div
@@ -1380,18 +1419,12 @@ export function Reader() {
           <Dialog.Overlay className="q-overlay" />
           <Dialog.Content className="q-dialog">
             <Dialog.Title asChild>
-              <h2>{answerDrop && answerDrop.pages.length > 1 ? "Remove pages that have answers?" : "Remove a page that has answers?"}</h2>
+              <h2>{confirmCopy ? confirmCopy.title : "Remove a page that has answers?"}</h2>
             </Dialog.Title>
-            <Dialog.Description>
-              {answerDrop
-                ? answerDrop.pages.length > 1
-                  ? `Pages ${pageListLabel(answerDrop.pages)} have form answers or text boxes that are not in a saved copy. Removing the selected pages drops those answers. Undo puts the pages and the answers back.`
-                  : `Page ${pageListLabel(answerDrop.pages)} has form answers or text boxes that are not in a saved copy. Removing the page drops those answers. Undo puts the page and the answers back.`
-                : ""}
-            </Dialog.Description>
+            <Dialog.Description>{confirmCopy ? confirmCopy.body : ""}</Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => setAnswerDrop(null)}>
-                {answerDrop && answerDrop.pages.length > 1 ? "Keep the pages" : "Keep the page"}
+                {confirmCopy ? confirmCopy.keep : "Keep the page"}
               </button>
               <button
                 type="button"
@@ -1400,11 +1433,12 @@ export function Reader() {
                 onClick={() => {
                   const drop = answerDrop;
                   setAnswerDrop(null);
-                  if (!drop) return;
+                  const pdf = pdfRef.current;
+                  if (!drop || !pdf || !confirmStillApplies(drop.epoch, dropEpoch.current, drop.indices, pdf.numPages)) return;
                   void edit((bytes) => removePages(bytes, drop.indices), drop.atPage, { kind: "remove", indices: drop.indices });
                 }}
               >
-                {answerDrop && answerDrop.pages.length > 1 ? "Remove the pages" : "Remove the page"}
+                {confirmCopy ? confirmCopy.remove : "Remove the page"}
               </button>
             </div>
           </Dialog.Content>

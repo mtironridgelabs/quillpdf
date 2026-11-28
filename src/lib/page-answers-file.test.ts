@@ -93,4 +93,48 @@ describe("answers follow real form widgets", () => {
     assert.ok(incoming);
     assert.equal(insertedValues[incoming.id], undefined);
   });
+
+  it("keeps answers when two pages are removed, then undoes a move that followed an insert", async () => {
+    const doc = await PDFDocument.create();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const form = doc.getForm();
+    for (const label of ["A", "B", "C", "D"]) {
+      const page = doc.addPage([612, 792]);
+      const text = form.createTextField(`Page.${label}`);
+      text.setText(label);
+      text.addToPage(page, { x: 72, y: 680, width: 120, height: 24, font });
+    }
+    const original = await doc.save();
+    const before = await anchorsOf(original);
+    const values = Object.fromEntries(before.map((anchor) => [anchor.id, `answer ${anchor.name}`]));
+
+    const removed = await removePages(original, [0, 2]);
+    const removedAnchors = await anchorsOf(removed);
+    const removedDest = destinationsFor(4, { kind: "remove", indices: [0, 2] });
+    const removedValues = remapAnswers(before, removedAnchors, values, removedDest);
+    assert.equal(valueOn(removedAnchors, removedValues, "Page.B", 1), "answer Page.B");
+    assert.equal(valueOn(removedAnchors, removedValues, "Page.D", 2), "answer Page.D");
+    const removedBack = restoreAnswers(values, before, removedValues, removedAnchors, removedDest, 2);
+    assert.equal(valueOn(before, removedBack, "Page.A", 1), "answer Page.A");
+    assert.equal(valueOn(before, removedBack, "Page.C", 3), "answer Page.C");
+
+    const inserted = await insertPages(original, original, [0, 1], 2);
+    const insertedAnchors = await anchorsOf(inserted);
+    const insertDest = destinationsFor(4, { kind: "insert", beforeIndex: 2, count: 2 });
+    const insertedValues = remapAnswers(before, insertedAnchors, values, insertDest);
+    assert.equal(valueOn(insertedAnchors, insertedValues, "Page.C", 5), "answer Page.C");
+    assert.equal(valueOn(insertedAnchors, insertedValues, "Page.D", 6), "answer Page.D");
+
+    const moved = await movePages(inserted, [4, 5], 0);
+    const movedAnchors = await anchorsOf(moved);
+    const moveDest = destinationsFor(6, { kind: "move", indices: [4, 5], dest: 0 });
+    const movedValues = remapAnswers(insertedAnchors, movedAnchors, insertedValues, moveDest);
+    assert.equal(valueOn(movedAnchors, movedValues, "Page.C", 1), "answer Page.C");
+    assert.equal(valueOn(movedAnchors, movedValues, "Page.A", 3), "answer Page.A");
+    const movedBack = restoreAnswers(insertedValues, insertedAnchors, movedValues, movedAnchors, moveDest, 6);
+    assert.equal(valueOn(insertedAnchors, movedBack, "Page.C", 5), "answer Page.C");
+    const insertedBack = restoreAnswers(values, before, movedBack, insertedAnchors, insertDest, 6);
+    assert.equal(valueOn(before, insertedBack, "Page.A", 1), "answer Page.A");
+    assert.equal(valueOn(before, insertedBack, "Page.D", 4), "answer Page.D");
+  });
 });

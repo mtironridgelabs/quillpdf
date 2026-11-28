@@ -261,7 +261,40 @@ export function dirtyAfterPageUndo(
   return !sameAnswers(restoredValues, previousValues) || !sameNotes(restoredNotes, previousNotes);
 }
 
-/** Ctrl/Cmd+Z undoes a page edit only when focus is outside a text control. */
-export function isPageUndo(key: string, meta: boolean, typing: boolean) {
-  return meta && !typing && key.toLowerCase() === "z";
+/**
+ * Ctrl/Cmd+Z undoes a page edit only from the main toolbar.
+ * Shift is left for redo, which Quill does not do. Forms, presentation,
+ * an open dialog, and a text control all keep the key.
+ */
+export function isPageUndo(input: {
+  key: string;
+  meta: boolean;
+  shift: boolean;
+  typing: boolean;
+  forms: boolean;
+  presenting: boolean;
+  dialog: boolean;
+}) {
+  if (!input.meta || input.shift || input.typing || input.forms || input.presenting || input.dialog) return false;
+  return input.key.toLowerCase() === "z";
+}
+
+/** A remove confirmation is stale once the document changes or the pages are gone. */
+export function confirmStillApplies(epoch: number, currentEpoch: number, indices: readonly number[], pageCount: number) {
+  if (epoch !== currentEpoch || pageCount < 1) return false;
+  return indices.every((index) => index >= 0 && index < pageCount);
+}
+
+/** Wording follows how many pages will actually be removed, not only how many hold answers. */
+export function removeConfirmCopy(selectedCount: number, answerLabel: string, answerCount: number) {
+  const selectedMany = selectedCount > 1;
+  const subject = answerCount > 1 ? `Pages ${answerLabel} have` : `Page ${answerLabel} has`;
+  const dropping = selectedMany ? "Removing the selected pages drops those answers." : "Removing the page drops those answers.";
+  const undone = selectedMany ? "Undo puts the pages and the answers back." : "Undo puts the page and the answers back.";
+  return {
+    title: selectedMany ? "Remove pages that have answers?" : "Remove a page that has answers?",
+    body: `${subject} form answers or text boxes that are not in a saved copy. ${dropping} ${undone}`,
+    keep: selectedMany ? "Keep the pages" : "Keep the page",
+    remove: selectedMany ? "Remove the pages" : "Remove the page",
+  };
 }

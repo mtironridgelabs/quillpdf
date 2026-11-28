@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  confirmStillApplies,
   destinationsFor,
   dirtyAfterPageUndo,
   isPageUndo,
   pagesLosingAnswers,
   remapAnswers,
   remapNotes,
+  removeConfirmCopy,
   restoreAnswers,
   restoreNotes,
   type FieldAnchor,
@@ -161,10 +163,153 @@ describe("page answer map", () => {
   });
 
   it("lets Ctrl+Z inside a text control undo text, and undoes a page otherwise", () => {
-    assert.equal(isPageUndo("z", true, false), true);
-    assert.equal(isPageUndo("Z", true, false), true);
-    assert.equal(isPageUndo("z", true, true), false);
-    assert.equal(isPageUndo("z", false, false), false);
-    assert.equal(isPageUndo("y", true, false), false);
+    const toolbar = { key: "z", meta: true, shift: false, typing: false, forms: false, presenting: false, dialog: false };
+    assert.equal(isPageUndo(toolbar), true);
+    assert.equal(isPageUndo({ ...toolbar, key: "Z" }), true);
+    assert.equal(isPageUndo({ ...toolbar, typing: true }), false);
+    assert.equal(isPageUndo({ ...toolbar, shift: true }), false);
+    assert.equal(isPageUndo({ ...toolbar, forms: true }), false);
+    assert.equal(isPageUndo({ ...toolbar, presenting: true }), false);
+    assert.equal(isPageUndo({ ...toolbar, dialog: true }), false);
+    assert.equal(isPageUndo({ ...toolbar, meta: false }), false);
+    assert.equal(isPageUndo({ ...toolbar, key: "y" }), false);
+  });
+
+  it("drops a remove confirmation that belongs to an older document or a missing page", () => {
+    assert.equal(confirmStillApplies(3, 3, [0, 2], 4), true);
+    assert.equal(confirmStillApplies(3, 4, [0], 4), false);
+    assert.equal(confirmStillApplies(3, 3, [0, 4], 4), false);
+    assert.equal(confirmStillApplies(3, 3, [0], 0), false);
+  });
+
+  it("names every selected page in the remove prompt when only one of them has answers", () => {
+    const copy = removeConfirmCopy(3, "2", 1);
+    assert.equal(copy.title, "Remove pages that have answers?");
+    assert.equal(copy.keep, "Keep the pages");
+    assert.equal(copy.remove, "Remove the pages");
+    assert.match(copy.body, /Page 2 has/);
+    assert.match(copy.body, /selected pages/);
+    const one = removeConfirmCopy(1, "2", 1);
+    assert.equal(one.remove, "Remove the page");
+    assert.match(one.body, /Removing the page drops/);
+  });
+
+  it("drops answers on every removed page and brings the whole set back", () => {
+    const before = [box("a", "A", 1), box("b", "B", 2), box("c", "C", 3), box("d", "D", 4)];
+    const destinations = destinationsFor(4, { kind: "remove", indices: [0, 2] });
+    assert.deepEqual(destinations, [null, 1, null, 2]);
+    const after = [box("b2", "B", 1), box("d2", "D", 2)];
+    const values = { a: "1", b: "2", c: "3", d: "4" };
+    const mapped = remapAnswers(before, after, values, destinations);
+    assert.deepEqual(mapped, { b2: "2", d2: "4" });
+    const notes = remapNotes(
+      [note("na", 1, "A"), note("nb", 2, "B"), note("nc", 3, "C"), note("nd", 4, "D")],
+      destinations,
+    );
+    assert.deepEqual(
+      notes.map((item) => [item.id, item.page]),
+      [
+        ["nb", 1],
+        ["nd", 2],
+      ],
+    );
+    const restored = restoreAnswers(values, before, { ...mapped, b2: "2b" }, after, destinations, 2);
+    assert.deepEqual(restored, { a: "1", b: "2b", c: "3", d: "4" });
+    const back = restoreNotes(notes, [note("na", 1, "A"), note("nb", 2, "B"), note("nc", 3, "C"), note("nd", 4, "D")], destinations, 2);
+    assert.deepEqual(
+      back.map((item) => item.id),
+      ["na", "nb", "nc", "nd"],
+    );
+  });
+
+  it("keeps a moved block of pages in order", () => {
+    const destinations = destinationsFor(5, { kind: "move", indices: [1, 3], dest: 1 });
+    assert.deepEqual(destinations, [1, 2, 4, 3, 5]);
+    const before = [box("a", "A", 1), box("b", "B", 2), box("c", "C", 3), box("d", "D", 4), box("e", "E", 5)];
+    const after = [box("a2", "A", 1), box("b2", "B", 2), box("d2", "D", 3), box("c2", "C", 4), box("e2", "E", 5)];
+    const mapped = remapAnswers(before, after, { b: "bee", d: "dee" }, destinations);
+    assert.deepEqual(mapped, { b2: "bee", d2: "dee" });
+    assert.deepEqual(destinationsFor(3, { kind: "insert", beforeIndex: 0, count: 2 }), [3, 4, 5]);
+  });
+
+  it("walks undo back through a move that followed an insert", () => {
+    const startAnchors = [box("a", "A", 1, 10), box("b", "B", 2, 10), box("c", "C", 3, 10)];
+    const startValues = { a: "one", b: "two", c: "three" };
+    const startNotes = [note("n1", 1, "first"), note("n3", 3, "third")];
+    const insertDest = destinationsFor(3, { kind: "insert", beforeIndex: 1, count: 2 });
+    assert.deepEqual(insertDest, [1, 4, 5]);
+    const insertedAnchors = [
+      box("a2", "A", 1, 10),
+      box("x", "X", 2, 40),
+      box("y", "Y", 3, 40),
+      box("b2", "B", 4, 10),
+      box("c2", "C", 5, 10),
+    ];
+    const insertedValues = remapAnswers(startAnchors, insertedAnchors, startValues, insertDest);
+    const insertedNotes = remapNotes(startNotes, insertDest);
+    assert.equal(insertedValues.x, undefined);
+    assert.deepEqual(
+      insertedNotes.map((item) => item.page),
+      [1, 5],
+    );
+
+    const editedValues = { ...insertedValues, b2: "TWO" };
+    const editedNotes = insertedNotes.map((item) => (item.id === "n3" ? { ...item, text: "THIRD" } : item));
+    const moveDest = destinationsFor(5, { kind: "move", indices: [3, 4], dest: 0 });
+    assert.deepEqual(moveDest, [3, 4, 5, 1, 2]);
+    const movedAnchors = [
+      box("b3", "B", 1, 10),
+      box("c3", "C", 2, 10),
+      box("a3", "A", 3, 10),
+      box("x3", "X", 4, 40),
+      box("y3", "Y", 5, 40),
+    ];
+    const movedValues = remapAnswers(insertedAnchors, movedAnchors, editedValues, moveDest);
+    const movedNotes = remapNotes(editedNotes, moveDest);
+    assert.equal(movedValues.b3, "TWO");
+    assert.equal(movedNotes.find((item) => item.id === "n3")?.page, 2);
+
+    const laterValues = { ...movedValues, a3: "ONE" };
+    const afterMoveValues = restoreAnswers(editedValues, insertedAnchors, laterValues, movedAnchors, moveDest, 5);
+    const afterMoveNotes = restoreNotes(movedNotes, editedNotes, moveDest, 5);
+    assert.equal(afterMoveValues.a2, "ONE");
+    assert.equal(afterMoveValues.b2, "TWO");
+    assert.equal(afterMoveNotes.find((item) => item.id === "n3")?.page, 5);
+    assert.equal(afterMoveNotes.find((item) => item.id === "n3")?.text, "THIRD");
+
+    const afterInsertValues = restoreAnswers(startValues, startAnchors, afterMoveValues, insertedAnchors, insertDest, 5);
+    const afterInsertNotes = restoreNotes(afterMoveNotes, startNotes, insertDest, 5);
+    assert.equal(afterInsertValues.a, "ONE");
+    assert.equal(afterInsertValues.b, "TWO");
+    assert.equal(afterInsertValues.c, "three");
+    assert.equal(afterInsertNotes.find((item) => item.id === "n1")?.page, 1);
+    assert.equal(afterInsertNotes.find((item) => item.id === "n3")?.page, 3);
+    assert.equal(afterInsertNotes.find((item) => item.id === "n3")?.text, "THIRD");
+  });
+
+  it("matches overlapping same-name widgets by the nearer rectangle", () => {
+    const before = [
+      { id: "a", name: "T", page: 1, rect: [0, 0, 80, 20] },
+      { id: "b", name: "T", page: 1, rect: [30, 0, 110, 20] },
+    ];
+    const after = [
+      { id: "b2", name: "T", page: 1, rect: [30.4, 0.1, 110.2, 20] },
+      { id: "a2", name: "T", page: 1, rect: [0.2, 0, 80.1, 20.1] },
+    ];
+    const mapped = remapAnswers(before, after, { a: "left", b: "right" }, destinationsFor(1, { kind: "rotate" }));
+    assert.deepEqual(mapped, { a2: "left", b2: "right" });
+
+    const near = [
+      { id: "a", name: "T", page: 1, rect: [0, 0, 40, 12] },
+      { id: "b", name: "T", page: 1, rect: [1, 0, 41, 12] },
+    ];
+    const nearAfter = [
+      { id: "b2", name: "T", page: 1, rect: [1, 0, 41, 12] },
+      { id: "a2", name: "T", page: 1, rect: [0, 0, 40, 12] },
+    ];
+    assert.deepEqual(
+      remapAnswers(near, nearAfter, { a: "left", b: "right" }, destinationsFor(1, { kind: "rotate" })),
+      { a2: "left", b2: "right" },
+    );
   });
 });
