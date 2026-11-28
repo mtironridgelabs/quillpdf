@@ -1,4 +1,5 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFForm, type PDFRadioGroup } from "pdf-lib";
+import PDFHexString from "pdf-lib/cjs/core/objects/PDFHexString.js";
 import { type FillFieldReport, type FillReport, type FillResult } from "./fill-report.ts";
 
 export const NOTE_SIZE = 11;
@@ -66,7 +67,7 @@ export function wrapNote(text: string, maxWidth: number, widthOf: (line: string)
 
 const ink = rgb(27 / 255, 35 / 255, 48 / 255);
 
-const NEWLINE = new Set(["\n", "\r", "\f", "\u000B", "\t"]);
+const NEWLINE = new Set(["\n", "\r"]);
 
 type FieldGroup = {
   name: string;
@@ -79,9 +80,15 @@ export function fieldLabel(name: string) {
   return trimmed || "Unnamed field";
 }
 
-export function wantsChecked(value: string) {
+/** A radio choice. Appearance names such as "0" are real selections. Only a blank or Off is cleared. */
+export function radioIsOn(value: string) {
   const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.toLowerCase() !== "off" && trimmed !== "0";
+  return trimmed.length > 0 && trimmed.toLowerCase() !== "off";
+}
+
+/** A checkbox. "0" is off, because that is how an unchecked box is stored. */
+export function wantsChecked(value: string) {
+  return radioIsOn(value) && value.trim() !== "0";
 }
 
 /** Keep characters the page font can draw. Newlines stay, because the field layout handles them. */
@@ -184,7 +191,20 @@ function writeCheckbox(form: PDFForm, name: string, value: string) {
   box.updateAppearances();
 }
 
-/** pdf.js reports a radio's appearance name, which can differ from the choice a person sees. */
+type ChoiceOption = { exportValue: string; display: string };
+
+type ChoiceField = {
+  acroField: {
+    getOptions?: () => { value: { decodeText(): string }; display?: { decodeText(): string } }[];
+  };
+  select(value: string): void;
+  clear(): void;
+  updateAppearances(font: PDFFont): void;
+};
+
+const CHOICE_APPEARANCE = "the choice was saved, but its on-page text could not be updated";
+
+/** pdf.js may send an appearance name, an export value, or the label a person sees. */
 function radioOption(radio: PDFRadioGroup, value: string) {
   const options = radio.getOptions();
   if (options.includes(value)) return value;
@@ -195,33 +215,105 @@ function radioOption(radio: PDFRadioGroup, value: string) {
   const onValues = field.getOnValues?.() ?? [];
   const exportValues = field.getExportValues?.();
   for (let index = 0; index < onValues.length; index++) {
-    if (onValues[index]?.decodeText() === value) return exportValues?.[index]?.decodeText() ?? value;
+    const onValue = onValues[index]?.decodeText();
+    const exportValue = exportValues?.[index]?.decodeText();
+    if (value === onValue || value === exportValue) return exportValue || value;
   }
   return value;
 }
 
 function writeRadio(form: PDFForm, name: string, value: string) {
   const radio = form.getRadioGroup(name);
-  if (!wantsChecked(value)) radio.clear();
+  if (!radioIsOn(value)) radio.clear();
   else radio.select(radioOption(radio, value));
   radio.updateAppearances();
 }
 
-function writeChoice(form: PDFForm, font: PDFFont, name: string, kind: "dropdown" | "optionlist", value: string) {
-  const field = kind === "dropdown" ? form.getDropdown(name) : form.getOptionList(name);
-  if (!value) field.clear();
-  else field.select(value);
-  try {
+function choiceOptions(field: ChoiceField): ChoiceOption[] {
+  return (field.acroField.getOptions?.() ?? []).map((option) => {
+    const exportValue = option.value.decodeText();
+    return { exportValue, display: option.display?.decodeText() ?? exportValue };
+  });
+}
+
+function resolveChoice(field: ChoiceField, value: string) {
+  const match = choiceOptions(field).find((option) => option.exportValue === value || option.display === value);
+  if (!match) return { stored: value, shown: value };
+  return { stored: match.exportValue, shown: match.display };
+}
+
+function pdfText(value: string) {
+  const ctor = PDFHexString as unknown as {
+    fromText?: (text: string) => unknown;
+    default?: { fromText(text: string): unknown };
+  };
+  const fromText = ctor.fromText ?? ctor.default?.fromText;
+  if (!fromText) throw new Error("Quill couldn't write this choice.");
+  return fromText(value);
+}
+
+/** Store the export value. A dropdown whose label differs has to allow that value. */
+function storeExport(field: ChoiceField, stored: string, shown: string) {
+  if (stored === shown) {
+    field.select(stored);
+    return;
+  }
+  (field as { enableEditing?: () => void }).enableEditing?.();
+  const acro = field.acroField as { setValues?: (values: unknown[]) => void };
+  if (!acro.setValues) {
+    field.select(stored);
+    return;
+  }
+  acro.setValues([pdfText(stored)]);
+}
+
+function paintChoice(field: ChoiceField, font: PDFFont, stored: string, shown: string) {
+  const { visible, dropped } = drawableText(font, shown);
+  const paint = (text: string) => {
+    if (text) field.select(text);
+    else field.clear();
     field.updateAppearances(font);
+  };
+  try {
+    if (dropped) {
+      paint(visible);
+      storeExport(field, stored, shown);
+      return CHOICE_APPEARANCE;
+    }
+    if (shown !== stored) {
+      paint(shown);
+      storeExport(field, stored, shown);
+      return "";
+    }
+    storeExport(field, stored, shown);
+    field.updateAppearances(font);
+    return "";
   } catch (error) {
     if (!isEncodingError(error)) throw error;
-    return `couldn't draw these characters: ${drawableText(font, value).dropped || value}`;
+    try {
+      field.clear();
+      field.updateAppearances(font);
+    } catch (again) {
+      if (!isEncodingError(again)) throw again;
+    }
+    storeExport(field, stored, shown);
+    return CHOICE_APPEARANCE;
   }
-  return "";
+}
+
+function writeChoice(form: PDFForm, font: PDFFont, name: string, kind: "dropdown" | "optionlist", value: string) {
+  const field = (kind === "dropdown" ? form.getDropdown(name) : form.getOptionList(name)) as ChoiceField;
+  if (!value) {
+    field.clear();
+    field.updateAppearances(font);
+    return "";
+  }
+  const { stored, shown } = resolveChoice(field, value);
+  return paintChoice(field, font, stored, shown);
 }
 
 function chosenRadio(widgets: StampField[]) {
-  const selected = widgets.map((widget) => widget.value).filter((value) => wantsChecked(value));
+  const selected = widgets.map((widget) => widget.value).filter((value) => radioIsOn(value));
   const unique = [...new Set(selected)];
   return {
     value: unique.length > 0 ? unique[unique.length - 1]! : "Off",

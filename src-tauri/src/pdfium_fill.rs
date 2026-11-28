@@ -65,8 +65,14 @@ fn unsupported_reason(kind: &str) -> Option<&'static str> {
     }
 }
 
+fn radio_is_on(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off")
+}
+
 /// One entry per field name. A later widget with the same name is not dropped:
-/// a different answer is kept and marked as a conflict.
+/// a different answer is kept and marked as a conflict. Radio widgets that are
+/// off do not replace the selected choice.
 pub(crate) fn plan_writes<'a>(fields: &[FieldWrite<'a>]) -> Vec<PlannedWrite<'a>> {
     let mut planned = Vec::new();
     let mut index = std::collections::HashMap::<&str, usize>::new();
@@ -83,6 +89,17 @@ pub(crate) fn plan_writes<'a>(fields: &[FieldWrite<'a>]) -> Vec<PlannedWrite<'a>
         }
         if let Some(slot) = index.get(field.name).copied() {
             let entry = &mut planned[slot];
+            if entry.kind == "radio" && field.kind == "radio" {
+                let incoming = radio_is_on(field.value);
+                let current = radio_is_on(entry.value);
+                if incoming && current && entry.value != field.value {
+                    entry.conflict = true;
+                    entry.value = field.value;
+                } else if incoming && !current {
+                    entry.value = field.value;
+                }
+                continue;
+            }
             if entry.value != field.value || entry.kind != field.kind {
                 entry.conflict = true;
                 entry.value = field.value;
@@ -329,7 +346,12 @@ unsafe fn fill_document(
 
 fn wants_checked(value: &str) -> bool {
     let trimmed = value.trim();
-    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("off") && trimmed != "0"
+    radio_is_on(value) && trimmed != "0"
+}
+
+/// The text read back after a write. A mismatch means the field was not actually set.
+pub(crate) fn text_write_stuck(requested: &str, actual: &str) -> bool {
+    actual == requested
 }
 
 enum WriteOutcome {
@@ -412,7 +434,7 @@ unsafe fn write_radio(
     if hits.is_empty() {
         return WriteOutcome::Skipped("couldn't find this field".into());
     }
-    if !wants_checked(value) {
+    if !radio_is_on(value) {
         return if hits.iter().any(|hit| hit.checked) {
             WriteOutcome::Skipped("this radio button can't be cleared".into())
         } else {
@@ -425,7 +447,12 @@ unsafe fn write_radio(
     if !hit.checked {
         click_widget(bindings, form, pages, &hit);
     }
-    WriteOutcome::Written
+    let after = collect_widgets(bindings, form, pages, name, FORMFIELD_RADIOBUTTON, true);
+    if after.iter().any(|widget| widget.export == value && widget.checked) {
+        WriteOutcome::Written
+    } else {
+        WriteOutcome::Skipped("couldn't select that choice".into())
+    }
 }
 
 unsafe fn write_choice(
@@ -457,6 +484,8 @@ unsafe fn write_choice(
             let label = read_wide(|buffer, len| {
                 bindings.FPDFAnnot_GetOptionLabel(form, annot, index, buffer, len)
             });
+            // The label is the display text. A one-string option uses that same
+            // text as its export value, so either one the caller has will match.
             if label == value {
                 selected = Some(index);
                 break;
@@ -495,7 +524,10 @@ unsafe fn write_choice(
     };
     let ok = bindings.FORM_SetIndexSelected(form, page, index, 1);
     let _ = bindings.FORM_ForceToKillFocus(form);
-    if bindings.is_true(ok) {
+    let annot_index = hits[0].annot_index;
+    let page_index = hits[0].page_index;
+    if bindings.is_true(ok) && option_is_selected(bindings, form, pages, page_index, annot_index, index)
+    {
         WriteOutcome::Written
     } else {
         WriteOutcome::Skipped("couldn't select that choice".into())
@@ -578,9 +610,13 @@ unsafe fn replace_widget_text(
     if !bindings.is_true(focused) {
         return false;
     }
-    let wrote = replace_focused(bindings, form, page, value);
+    if !replace_focused(bindings, form, page, value) {
+        let _ = bindings.FORM_ForceToKillFocus(form);
+        return false;
+    }
     let _ = bindings.FORM_ForceToKillFocus(form);
-    wrote
+    let actual = field_value(bindings, form, pages, hit);
+    text_write_stuck(value, &actual)
 }
 
 unsafe fn replace_focused(
@@ -607,6 +643,24 @@ unsafe fn click_widget(
     let _ = bindings.FORM_OnLButtonDown(form, page, 0, x, y);
     let _ = bindings.FORM_OnLButtonUp(form, page, 0, x, y);
     let _ = bindings.FORM_ForceToKillFocus(form);
+}
+
+unsafe fn option_is_selected(
+    bindings: &dyn PdfiumLibraryBindings,
+    form: FPDF_FORMHANDLE,
+    pages: &[FPDF_PAGE],
+    page_index: usize,
+    annot_index: i32,
+    index: c_int,
+) -> bool {
+    let page = pages[page_index];
+    let annot = bindings.FPDFPage_GetAnnot(page, annot_index);
+    if annot.is_null() {
+        return false;
+    }
+    let selected = bindings.is_true(bindings.FPDFAnnot_IsOptionSelected(form, annot, index));
+    bindings.FPDFPage_CloseAnnot(annot);
+    selected
 }
 
 unsafe fn field_value(
@@ -709,7 +763,7 @@ unsafe extern "C" fn write_block(writer: *mut FileWriter, data: *const c_void, s
 
 #[cfg(test)]
 mod tests {
-    use super::{plan_writes, FieldWrite};
+    use super::{plan_writes, text_write_stuck, FieldWrite};
 
     fn fields<'a>(rows: &'a [(&'a str, &'a str, &'a str)]) -> Vec<FieldWrite<'a>> {
         rows.iter()
@@ -751,6 +805,36 @@ mod tests {
         assert_eq!(planned[3].name, "Unnamed field");
         assert_eq!(planned[3].unsupported, Some("this field has no name"));
         assert_eq!(planned[4].unsupported, Some("this field type isn't supported"));
+    }
+
+    #[test]
+    fn a_radio_group_keeps_the_real_choice_and_ignores_off_siblings() {
+        let input = fields(&[
+            ("Plan", "radio", "Off"),
+            ("Plan", "radio", "0"),
+            ("Plan", "radio", "Off"),
+        ]);
+        let planned = plan_writes(&input);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].value, "0");
+        assert!(!planned[0].conflict);
+
+        let conflict = fields(&[
+            ("Plan", "radio", "0"),
+            ("Plan", "radio", "Off"),
+            ("Plan", "radio", "1"),
+        ]);
+        let planned = plan_writes(&conflict);
+        assert_eq!(planned[0].value, "1");
+        assert!(planned[0].conflict);
+    }
+
+    #[test]
+    fn a_text_write_counts_only_when_the_value_read_back_matches() {
+        assert!(text_write_stuck("Ada", "Ada"));
+        assert!(text_write_stuck("0", "0"));
+        assert!(!text_write_stuck("Ada", ""));
+        assert!(!text_write_stuck("Ada", "Bea"));
     }
 
     #[test]

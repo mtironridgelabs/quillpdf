@@ -123,6 +123,13 @@ describe("raster fill", () => {
     assert.ok(calls.filter((call) => call.startsWith("fillRect:")).length >= 3);
   });
 
+  it("draws a radio whose appearance name is 0", () => {
+    const { context, calls } = recordingCanvas();
+    const reports = paintAnswers(context, viewport, 1, [field({ name: "Plan", kind: "radio", value: "0" })], []);
+    assert.ok(calls.includes("fillText:●"));
+    assert.equal(reports[0]?.status, "written");
+  });
+
   it("reports a field type it cannot draw and does not leave that widget covered", () => {
     const { context, calls } = recordingCanvas();
     const reports = paintAnswers(context, viewport, 1, [field({ name: "Sign", kind: "unsupported", value: "x" })], []);

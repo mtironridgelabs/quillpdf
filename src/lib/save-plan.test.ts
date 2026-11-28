@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { saveFollowThrough } from "./fill-report.ts";
 import {
   LOCKED_FIELDS,
   LOCKED_FIELDS_BROWSER,
@@ -57,6 +58,22 @@ describe("locked form save", () => {
     assert.match(partial, /Some answers were not written: Plan \(that choice isn't on the form\)/);
     assert.match(partial, /Some answers were changed: Notes \(couldn't draw these characters: 東京\)/);
     assert.equal(partial.includes("City"), false);
+    const skipped = saveFollowThrough({
+      notice: "fields",
+      report: { fields: [{ name: "Plan", status: "skipped", detail: "that choice isn't on the form" }] },
+    });
+    assert.deepEqual(skipped, { reload: false, markClean: false, allowClose: false });
+    const changed = saveFollowThrough({
+      notice: "fields",
+      report: { fields: [{ name: "City", status: "changed", detail: "couldn't draw these characters: 東京" }] },
+    });
+    assert.deepEqual(changed, { reload: true, markClean: true, allowClose: false });
+    assert.deepEqual(saveFollowThrough({ notice: "fields", report: { fields: [{ name: "City", status: "written" }] } }), {
+      reload: true,
+      markClean: true,
+      allowClose: true,
+    });
+    assert.equal(saveFollowThrough({ notice: "picture-failed", report: { fields: [] } }).allowClose, false);
     assert.equal(releasedCopyName("Contract.pdf", false), "Contract (unlocked).pdf");
     assert.equal(releasedCopyName("Contract.PDF", true), "Contract (flattened).pdf");
     assert.equal(releasedCopyName("notes", false), "notes (unlocked).pdf");

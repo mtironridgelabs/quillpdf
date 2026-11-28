@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import { describe, it } from "node:test";
 import { PDFDocument, StandardFonts } from "pdf-lib";
 import { applyFill, type StampField } from "./pdf-fill.ts";
+
+const require = createRequire(import.meta.url);
+const PDFString = require("pdf-lib/cjs/core/objects/PDFString.js").default as {
+  of(value: string): unknown;
+};
+const PDFHexString = require("pdf-lib/cjs/core/objects/PDFHexString.js").default as {
+  fromText(value: string): unknown;
+};
 
 const textField = (name: string, value: string): StampField => ({
   name,
@@ -180,6 +189,115 @@ describe("pdf fill", () => {
     assert.ok(note);
     assert.equal(saved.getForm().getTextField(note.getName()).getText(), "Note 東京");
     assert.match(filled.report.fields.find((field) => field.name === "Text box")?.detail ?? "", /東京/);
+  });
+
+  it("keeps the first radio option when its appearance name is 0", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const radio = doc.getForm().createRadioGroup("Plan");
+    radio.addOptionToPage("Monthly", page, { x: 72, y: 620, width: 18, height: 18 });
+    radio.addOptionToPage("Yearly", page, { x: 72, y: 590, width: 18, height: 18 });
+    const filled = await applyFill(await doc.save(), [
+      { name: "Plan", kind: "radio", value: "0", page: 1, rect: [72, 620, 90, 638] },
+      { name: "Plan", kind: "radio", value: "Off", page: 1, rect: [72, 590, 90, 608] },
+    ], []);
+    const saved = await PDFDocument.load(filled.bytes);
+    assert.equal(saved.getForm().getRadioGroup("Plan").getSelected(), "Monthly");
+    assert.equal(filled.report.fields[0]?.status, "written");
+    assert.equal(filled.report.fields[0]?.detail, undefined);
+  });
+
+  it("still treats 0 as an unchecked checkbox", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const box = doc.getForm().createCheckBox("Agree");
+    box.addToPage(page, { x: 72, y: 660, width: 18, height: 18 });
+    box.check();
+    const filled = await applyFill(await doc.save(), [
+      { name: "Agree", kind: "checkbox", value: "0", page: 1, rect: [72, 660, 90, 678] },
+    ], []);
+    assert.equal((await PDFDocument.load(filled.bytes)).getForm().getCheckBox("Agree").isChecked(), false);
+    assert.equal(filled.report.fields[0]?.status, "written");
+  });
+
+  it("selects a dropdown or list by its export value or its label", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const form = doc.getForm();
+    const color = form.createDropdown("Color");
+    color.addToPage(page, { x: 72, y: 540, width: 140, height: 24, font });
+    const size = form.createOptionList("Size");
+    size.addToPage(page, { x: 72, y: 460, width: 140, height: 48, font });
+    const pairs = (field: { acroField: object }, options: [string, string][]) => {
+      const acro = field.acroField as {
+        setOptions(options: { value: unknown; display: unknown }[]): void;
+      };
+      acro.setOptions(
+        options.map(([exportValue, display]) => ({
+          value: PDFString.of(exportValue),
+          display: PDFString.of(display),
+        })),
+      );
+    };
+    pairs(color, [
+      ["r", "Red"],
+      ["b", "Blue"],
+    ]);
+    pairs(size, [
+      ["s", "Small"],
+      ["l", "Large"],
+    ]);
+    const bytes = await doc.save();
+    const byLabel = await applyFill(bytes, [
+      { name: "Color", kind: "dropdown", value: "Blue", page: 1, rect: [72, 540, 212, 564] },
+      { name: "Size", kind: "optionlist", value: "Small", page: 1, rect: [72, 460, 212, 508] },
+    ], []);
+    let saved = await PDFDocument.load(byLabel.bytes);
+    assert.deepEqual(saved.getForm().getDropdown("Color").getSelected(), ["b"]);
+    assert.deepEqual(saved.getForm().getOptionList("Size").getSelected(), ["s"]);
+    assert.equal(byLabel.report.fields.every((field) => field.status === "written"), true);
+
+    const byExport = await applyFill(byLabel.bytes, [
+      { name: "Color", kind: "dropdown", value: "r", page: 1, rect: [72, 540, 212, 564] },
+      { name: "Size", kind: "optionlist", value: "l", page: 1, rect: [72, 460, 212, 508] },
+    ], []);
+    saved = await PDFDocument.load(byExport.bytes);
+    assert.deepEqual(saved.getForm().getDropdown("Color").getSelected(), ["r"]);
+    assert.deepEqual(saved.getForm().getOptionList("Size").getSelected(), ["l"]);
+  });
+
+  it("does not leave a choice appearance unchanged when the label cannot be drawn", async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([612, 792]);
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+    const color = doc.getForm().createDropdown("Color");
+    color.addOptions(["Red"]);
+    color.select("Red");
+    color.addToPage(page, { x: 72, y: 540, width: 140, height: 24, font });
+    const acro = color.acroField as { setOptions(options: { value: unknown; display: unknown }[]): void };
+    acro.setOptions([
+      { value: PDFHexString.fromText("r"), display: PDFHexString.fromText("Red") },
+      { value: PDFHexString.fromText("jp"), display: PDFHexString.fromText("東京") },
+    ]);
+    const filled = await applyFill(await doc.save(), [
+      { name: "Color", kind: "dropdown", value: "東京", page: 1, rect: [72, 540, 212, 564] },
+    ], []);
+    const saved = await PDFDocument.load(filled.bytes);
+    assert.deepEqual(saved.getForm().getDropdown("Color").getSelected(), ["jp"]);
+    const detail = filled.report.fields[0]?.detail ?? "";
+    assert.equal(filled.report.fields[0]?.status, "changed");
+    assert.match(detail, /on-page text could not be updated/);
+    assert.equal(detail.includes("couldn't draw these characters"), false);
+  });
+
+  it("reports a tab or form feed instead of failing the save", async () => {
+    const bytes = await textForm("City", "Old");
+    const value = "A\tB\fC\u000BD";
+    const filled = await applyFill(bytes, [textField("City", value)], []);
+    assert.equal((await PDFDocument.load(filled.bytes)).getForm().getTextField("City").getText(), value);
+    assert.equal(filled.report.fields[0]?.status, "changed");
+    assert.match(filled.report.fields[0]?.detail ?? "", /couldn't draw these characters/);
   });
 
   it("lets a broken file and a missing page reach the caller", async () => {

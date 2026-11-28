@@ -1,7 +1,7 @@
 import { PDFDocument } from "pdf-lib";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { type FillFieldReport, type FillResult } from "./fill-report.ts";
-import { NOTE_SIZE, fieldLabel, noteBox, wantsChecked, wrapNote, type FieldKind, type StampField, type StampNote } from "./pdf-fill.ts";
+import { NOTE_SIZE, fieldLabel, noteBox, radioIsOn, wantsChecked, wrapNote, type FieldKind, type StampField, type StampNote } from "./pdf-fill.ts";
 
 const ink = "#1B2330";
 
@@ -85,7 +85,8 @@ export type AnswerViewport = {
 const PAINTABLE = new Set<FieldKind>(["text", "checkbox", "radio", "dropdown", "optionlist"]);
 
 function blankValue(field: StampField) {
-  if (field.kind === "checkbox" || field.kind === "radio") return !wantsChecked(field.value);
+  if (field.kind === "radio") return !radioIsOn(field.value);
+  if (field.kind === "checkbox") return !wantsChecked(field.value);
   return !field.value;
 }
 

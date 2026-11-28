@@ -1,5 +1,6 @@
-import { base64ToBytes, bytesToBase64 } from "@/lib/desktop-bytes";
-import { type FillReport, type FillResult, type FillStatus } from "@/lib/fill-report";
+import { base64ToBytes, bytesToBase64 } from "./desktop-bytes.ts";
+import { type FillReport, type FillResult, type FillStatus } from "./fill-report.ts";
+import { invokeMessage } from "./invoke-message.ts";
 
 /**
  * True only for `npm run build:desktop` / `dev:desktop`. The web build replaces
@@ -26,10 +27,10 @@ export function dismissDefaultAppsPrompt(): void {
   }
 }
 
-type OpenedPdf = { name: string; base64: string };
+type OpenedPdf = { name: string; base64: string; path: string };
 
 export async function listenForOpenedPdfs(
-  onOpen: (name: string, bytes: Uint8Array) => void,
+  onOpen: (name: string, bytes: Uint8Array, path: string) => void,
 ): Promise<() => void> {
   if (!desktopShell) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
@@ -50,7 +51,7 @@ export async function listenForOpenedPdfs(
         for (;;) {
           const next = await invoke<OpenedPdf | null>("take_opened_pdf");
           if (!next) break;
-          onOpen(next.name, base64ToBytes(next.base64));
+          onOpen(next.name, base64ToBytes(next.base64), next.path);
         }
       } while (again);
     } finally {
@@ -93,11 +94,15 @@ export async function fillLockedForm(
   if (!desktopShell)
     throw new Error("Keeping a locked form editable is only available in the Windows app.");
   const { invoke } = await import("@tauri-apps/api/core");
-  const payload = await invoke<FilledPdf>("fill_locked_form", {
-    base64: bytesToBase64(bytes),
-    fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
-  });
-  return filledResult(payload);
+  try {
+    const payload = await invoke<FilledPdf>("fill_locked_form", {
+      base64: bytesToBase64(bytes),
+      fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
+    });
+    return filledResult(payload);
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't fill this locked form."));
+  }
 }
 
 /** Drop an owner lock. Flatten paints the fields onto the pages first. Windows only. */
@@ -108,12 +113,16 @@ export async function releaseLockedForm(
 ): Promise<FillResult> {
   if (!desktopShell) throw new Error("Removing a lock is only available in the Windows app.");
   const { invoke } = await import("@tauri-apps/api/core");
-  const payload = await invoke<FilledPdf>("release_locked_form", {
-    base64: bytesToBase64(bytes),
-    fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
-    flatten,
-  });
-  return filledResult(payload);
+  try {
+    const payload = await invoke<FilledPdf>("release_locked_form", {
+      base64: bytesToBase64(bytes),
+      fields: fields.map((field) => ({ name: field.name, kind: field.kind, value: field.value })),
+      flatten,
+    });
+    return filledResult(payload);
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't save that copy."));
+  }
 }
 
 /** Close the window without asking again. Used after the unsaved-changes dialog. */
@@ -124,8 +133,26 @@ export async function destroyWindow(): Promise<void> {
 }
 
 /**
+ * Tell the shell which file is on screen, or null when the open file has no path.
+ * `generation` lets a newer note win if an open and a close overlap.
+ * The shell uses this only to refuse saving over that file. It is not the write path.
+ */
+export async function noteOpenPdf(path: string | null, generation: number): Promise<void> {
+  if (!desktopShell) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    await invoke("note_open_pdf", { path, generation });
+  } catch (error) {
+    throw new Error(
+      invokeMessage(error, "Quill couldn't protect the original PDF from being overwritten."),
+    );
+  }
+}
+
+/**
  * Native save dialog, owned by the shell. The page never chooses the path.
  * Returns the chosen path, or null when the user cancels.
+ * A shell error is thrown as an Error whose message is the text the user should see.
  */
 export async function savePdfWithDialog(
   bytes: Uint8Array,
@@ -140,8 +167,9 @@ export async function savePdfWithDialog(
       base64: bytesToBase64(bytes),
     });
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(message);
+    throw new Error(
+      invokeMessage(error, "Couldn't save the PDF. The file you chose was not changed."),
+    );
   }
 }
 

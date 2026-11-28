@@ -1,7 +1,9 @@
 mod pdfium_fill;
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -12,16 +14,29 @@ use tauri_plugin_dialog::DialogExt;
 const MAX_PDF_BYTES: usize = 256 * 1024 * 1024;
 const NETWORK_SAVE: &str =
     "Quill will not save onto a network path. Choose a folder on this computer.";
+const OPEN_ORIGINAL: &str =
+    "Quill won't overwrite the PDF you have open. Choose a different name for the copy.";
 
-/// Latest PDF the shell was asked to open. The webview pulls the bytes.
+/// Latest PDF the shell was asked to open, and the file the page is actually showing.
 struct LaunchQueue {
     pending: Mutex<Option<PathBuf>>,
+    open: Mutex<OpenDocument>,
+}
+
+/// The open original, with a generation so a late note cannot overwrite a newer one.
+/// `saves` counts save dialogs that have already snapshotted `path`.
+struct OpenDocument {
+    generation: u64,
+    path: Option<PathBuf>,
+    saves: u32,
 }
 
 #[derive(serde::Serialize)]
 struct OpenedPdf {
     name: String,
     base64: String,
+    /// Canonical path. The page sends it back when this file is the one on screen.
+    path: String,
 }
 
 fn pdf_from_arg(arg: &str) -> Option<PathBuf> {
@@ -89,11 +104,46 @@ fn take_opened_pdf(queue: State<LaunchQueue>) -> Result<Option<OpenedPdf>, Strin
     Ok(Some(OpenedPdf {
         name,
         base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        path: path.to_string_lossy().into_owned(),
     }))
 }
 
-/// The page sends the bytes and a suggested name. It does not send a path.
-/// The save dialog runs here, and the write uses only the folder the user picked.
+/// The page reports which file is on screen. A later note wins, so a close that
+/// races with an open cannot leave the closed file marked as current.
+#[tauri::command]
+fn note_open_pdf(
+    queue: State<LaunchQueue>,
+    path: Option<String>,
+    generation: u64,
+) -> Result<(), String> {
+    let open = queue
+        .open
+        .lock()
+        .map_err(|_| "Quill couldn't remember the open PDF.".to_string())?;
+    if generation < open.generation {
+        return Ok(());
+    }
+    drop(open);
+    // A failed resolve still replaces the previous file. Leaving the old path in place
+    // would protect a PDF that is no longer the one on screen.
+    let (remembered, failed) = match remembered_open_file(path.as_deref()) {
+        Ok(path) => (path, None),
+        Err(err) => (None, Some(err)),
+    };
+    let mut open = queue
+        .open
+        .lock()
+        .map_err(|_| "Quill couldn't remember the open PDF.".to_string())?;
+    remember_open(&mut open, generation, remembered, failed.is_some());
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// The page sends the bytes and a suggested name. It does not choose the write path.
+/// The save dialog runs here. Bytes land in a temp file in that folder, then replace
+/// the destination. The open original is refused, even under another spelling of the path.
 #[tauri::command]
 async fn save_pdf_copy(
     app: AppHandle,
@@ -102,6 +152,10 @@ async fn save_pdf_copy(
 ) -> Result<Option<String>, String> {
     let bytes = decode_pdf_bytes(&base64)?;
     let suggested = suggested_pdf_name(&filename);
+    // Taken before the dialog. Closing the document while the dialog is up must not
+    // change which file this save is protecting.
+    let open = begin_save(&app)?;
+    let _save = SaveInFlight(&app);
     // Async commands are not on the window thread, so the blocking dialog is the one that won't deadlock.
     let picked = app
         .dialog()
@@ -117,8 +171,258 @@ async fn save_pdf_copy(
         .into_path()
         .map_err(|_| "Choose a folder on this computer.".to_string())?;
     let destination = local_pdf_destination(&path)?;
-    fs::write(&destination, &bytes).map_err(|err| format!("Couldn't save the PDF: {err}"))?;
+    commit_pdf_copy(open.as_deref(), &destination, &bytes)?;
     Ok(Some(destination.display().to_string()))
+}
+
+/// Holds the save count until the dialog and the write have both finished.
+struct SaveInFlight<'a>(&'a AppHandle);
+
+impl Drop for SaveInFlight<'_> {
+    fn drop(&mut self) {
+        end_save(self.0);
+    }
+}
+
+fn begin_save(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+    with_open_document(app, |open| {
+        open.saves = open.saves.saturating_add(1);
+        open.path.clone()
+    })
+}
+
+fn end_save(app: &AppHandle) {
+    let _ = with_open_document(app, |open| {
+        open.saves = open.saves.saturating_sub(1);
+    });
+}
+
+fn with_open_document<T>(
+    app: &AppHandle,
+    update: impl FnOnce(&mut OpenDocument) -> T,
+) -> Result<T, String> {
+    let queue = app
+        .try_state::<LaunchQueue>()
+        .ok_or_else(|| "Quill couldn't check the open PDF.".to_string())?;
+    let mut open = queue
+        .open
+        .lock()
+        .map_err(|_| "Quill couldn't check the open PDF.".to_string())?;
+    Ok(update(&mut open))
+}
+
+fn remembered_open_file(path: Option<&str>) -> Result<Option<PathBuf>, String> {
+    let Some(text) = path.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let canonical = Path::new(text).canonicalize().map_err(|_| {
+        "Quill couldn't find the open PDF, so it can't promise the original stays untouched."
+            .to_string()
+    })?;
+    if !canonical.is_file() {
+        return Err(
+            "Quill couldn't find the open PDF, so it can't promise the original stays untouched."
+                .into(),
+        );
+    }
+    Ok(Some(canonical))
+}
+
+fn remember_open(
+    open: &mut OpenDocument,
+    generation: u64,
+    path: Option<PathBuf>,
+    clear_during_save: bool,
+) {
+    if generation < open.generation {
+        return;
+    }
+    open.generation = generation;
+    // A close while the save dialog is up must keep the file that save already snapshotted.
+    // A failed open still clears it: that PDF is no longer the one on screen.
+    if path.is_none() && open.saves > 0 && !clear_during_save {
+        return;
+    }
+    open.path = path;
+}
+
+fn commit_pdf_copy(open: Option<&Path>, destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    refuse_open_original(open, destination)?;
+    write_pdf_atomically(destination, bytes)
+}
+
+/// Canonical paths, so `C:\Docs\a.pdf` and `C:\docs\A.PDF` are the same file.
+/// A missing destination is a new file. A missing open original cannot be that destination,
+/// so the edits can still be saved. Any other failure to resolve either path refuses the save.
+fn refuse_open_original(open: Option<&Path>, destination: &Path) -> Result<(), String> {
+    let Some(open) = open.filter(|path| !path.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let dest_canon = match destination.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(OPEN_ORIGINAL.to_string()),
+    };
+    let open_canon = match open.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(OPEN_ORIGINAL.to_string()),
+    };
+    if open_canon == dest_canon {
+        Err(OPEN_ORIGINAL.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_pdf_atomically(destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_pdf_replacing(destination, bytes, replace_destination)
+}
+
+/// Write the whole PDF beside the destination, flush it, then publish the name.
+/// `replace` is called only after the temp file is closed. On any error the temp file is removed
+/// and the destination is left as it was.
+fn write_pdf_replacing(
+    destination: &Path,
+    bytes: &[u8],
+    replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let (file, mut temp) = create_temp_pdf(destination).map_err(save_error)?;
+    // `write_synced` owns the handle, so a panic or early return closes it before
+    // `temp` is dropped. Windows cannot delete a file that is still open.
+    if let Err(err) = write_synced(file, bytes) {
+        return Err(save_error(err));
+    }
+    if let Err(err) = replace(temp.path(), destination) {
+        return Err(save_error(err));
+    }
+    temp.disarm();
+    #[cfg(unix)]
+    sync_parent_dir(destination);
+    Ok(())
+}
+
+fn write_synced(mut file: fs::File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn save_error(err: io::Error) -> String {
+    format!("Couldn't save the PDF: {err}. The file you chose was not changed.")
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn temp_pdf_name() -> String {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(".{:x}-{seq:x}.quilltmp", std::process::id())
+}
+
+fn create_temp_pdf(destination: &Path) -> io::Result<(fs::File, TempFile)> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut last_error = None;
+    for _ in 0..8 {
+        let path = parent.join(temp_pdf_name());
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => {
+                return Ok((
+                    file,
+                    TempFile {
+                        path,
+                        armed: true,
+                    },
+                ))
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => last_error = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "couldn't create a temporary file",
+        )
+    }))
+}
+
+/// Publish the temp file under the destination name.
+///
+/// On Windows, `MoveFileExW` replaces an existing file only when asked. The copy-allowed
+/// flag is left off so a failure cannot fall back to copy-and-delete and remove the
+/// destination. The temp file and the destination are in the same folder, so this stays
+/// on one volume. `MOVEFILE_WRITE_THROUGH` returns after the new name is on disk.
+fn replace_destination(temp: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let from = wide_null(temp);
+        let to = wide_null(destination);
+        let ok = unsafe {
+            MoveFileExW(
+                from.as_ptr(),
+                to.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, destination)
+    }
+}
+
+#[cfg(windows)]
+fn wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(destination: &Path) {
+    let Some(parent) = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    else {
+        return;
+    };
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
 }
 
 fn decode_pdf_bytes(base64_text: &str) -> Result<Vec<u8>, String> {
@@ -239,8 +543,12 @@ fn pdf_file_name(path: &Path) -> Result<&std::ffi::OsStr, String> {
     Ok(name)
 }
 
+/// Windows treats the name before the first dot as the device name, and ignores
+/// trailing spaces and dots. `con.pdf` and `con.backup.pdf` are both `con`.
 fn is_reserved_windows_name(name: &str) -> bool {
-    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    let trimmed = name.trim().trim_end_matches([' ', '.']);
+    let stem = trimmed.split_once('.').map(|(stem, _)| stem).unwrap_or(trimmed);
+    let stem = stem.trim().trim_end_matches([' ', '.']);
     matches!(
         stem.to_ascii_lowercase().as_str(),
         "con"
@@ -333,6 +641,11 @@ fn drive_letter(path: &Path) -> Option<u8> {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+    fn MoveFileExW(
+        lp_existing_file_name: *const u16,
+        lp_new_file_name: *const u16,
+        dw_flags: u32,
+    ) -> i32;
 }
 
 #[derive(serde::Deserialize)]
@@ -448,6 +761,11 @@ pub fn run() {
         }))
         .manage(LaunchQueue {
             pending: Mutex::new(None),
+            open: Mutex::new(OpenDocument {
+                generation: 0,
+                path: None,
+                saves: 0,
+            }),
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -458,6 +776,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             take_opened_pdf,
+            note_open_pdf,
             save_pdf_copy,
             fill_locked_form,
             release_locked_form,
@@ -470,11 +789,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_encoded_len, decode_pdf_bytes, is_network_or_device_path, is_reserved_windows_name,
-        local_pdf_destination, max_base64_chars, pdf_from_arg, suggested_pdf_name, MAX_PDF_BYTES,
+        check_encoded_len, commit_pdf_copy, decode_pdf_bytes, is_network_or_device_path,
+        is_reserved_windows_name, local_pdf_destination, max_base64_chars, pdf_from_arg, remember_open,
+        suggested_pdf_name, write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
     };
     use base64::Engine;
-    use std::path::Path;
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn ignores_flags_and_non_pdf_args() {
@@ -506,22 +828,26 @@ mod tests {
         assert_eq!(suggested_pdf_name(""), "document.pdf");
         assert_eq!(suggested_pdf_name("nul"), "document-nul.pdf");
         assert_eq!(suggested_pdf_name("con.pdf"), "document-con.pdf");
-        assert_eq!(suggested_pdf_name("con.backup.pdf"), "con.backup.pdf");
-        assert_eq!(suggested_pdf_name("con.backup"), "con.backup.pdf");
+        assert_eq!(suggested_pdf_name("con.backup.pdf"), "document-con.backup.pdf");
+        assert_eq!(suggested_pdf_name("con.backup"), "document-con.backup.pdf");
     }
 
     #[test]
-    fn reserved_windows_names_use_the_last_extension() {
+    fn reserved_windows_names_use_the_stem_before_the_first_dot() {
         assert!(is_reserved_windows_name("con.pdf"));
         assert!(is_reserved_windows_name("CON.PDF"));
+        assert!(is_reserved_windows_name("con.backup.pdf"));
+        assert!(is_reserved_windows_name("CON.BACKUP.PDF"));
         assert!(is_reserved_windows_name("aux.pdf"));
         assert!(is_reserved_windows_name("com1.pdf"));
         assert!(is_reserved_windows_name("lpt1.pdf"));
-        assert!(!is_reserved_windows_name("con.backup.pdf"));
-        assert!(!is_reserved_windows_name("con.backup.PDF"));
+        assert!(is_reserved_windows_name("nul"));
+        assert!(is_reserved_windows_name("nul."));
+        assert!(is_reserved_windows_name("con .pdf"));
+        assert!(is_reserved_windows_name("con."));
         assert!(!is_reserved_windows_name("file.con.pdf"));
         assert!(!is_reserved_windows_name("document.pdf"));
-        assert!(is_reserved_windows_name("nul"));
+        assert!(!is_reserved_windows_name("backup.con.pdf"));
     }
 
     #[test]
@@ -558,11 +884,7 @@ mod tests {
         assert!(local_pdf_destination(&folder.join("notes.txt")).is_err());
         assert!(local_pdf_destination(&folder.join("nul.pdf")).is_err());
         assert!(local_pdf_destination(&folder.join("con.pdf")).is_err());
-        let backup = local_pdf_destination(&folder.join("con.backup.pdf")).expect("not reserved");
-        assert_eq!(
-            backup.file_name().and_then(|name| name.to_str()),
-            Some("con.backup.pdf")
-        );
+        assert!(local_pdf_destination(&folder.join("con.backup.pdf")).is_err());
     }
 
     #[cfg(unix)]
@@ -578,5 +900,204 @@ mod tests {
         assert!(message.contains("shortcut"));
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
+    }
+
+    #[test]
+    fn atomic_save_writes_and_replaces_without_leaving_a_temp_file() {
+        let dir = ScratchDir::new("save-ok");
+        let dest = dir.path().join("copy.pdf");
+        commit_pdf_copy(None, &dest, b"%PDF-1.4\nfirst").expect("create");
+        assert_eq!(fs::read(&dest).expect("read"), b"%PDF-1.4\nfirst");
+        commit_pdf_copy(None, &dest, b"%PDF-1.4\nsecond").expect("replace");
+        assert_eq!(fs::read(&dest).expect("read"), b"%PDF-1.4\nsecond");
+        assert!(quill_temps(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn failed_save_leaves_the_existing_file_and_removes_the_temp_file() {
+        let dir = ScratchDir::new("save-fail");
+        let dest = dir.path().join("copy.pdf");
+        fs::write(&dest, b"%PDF-1.4\nold").expect("seed");
+        let err = write_pdf_replacing(&dest, b"%PDF-1.4\nnew", |temp, target| {
+            assert_eq!(temp.parent(), target.parent());
+            assert_eq!(fs::read(temp).expect("temp bytes"), b"%PDF-1.4\nnew");
+            let name = temp
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            assert!(name.ends_with(".quilltmp"));
+            Err(io::Error::new(io::ErrorKind::Other, "disk full"))
+        })
+        .expect_err("replace fails");
+        assert!(err.contains("disk full"));
+        assert!(err.contains("not changed"));
+        assert_eq!(fs::read(&dest).expect("read"), b"%PDF-1.4\nold");
+        assert!(quill_temps(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn refuses_to_save_over_the_open_pdf() {
+        let dir = ScratchDir::new("save-open");
+        let dest = dir.path().join("open.pdf");
+        fs::write(&dest, b"%PDF-1.4\noriginal").expect("seed");
+        let open = dest.canonicalize().expect("canonical");
+        let other_spelling = dir.path().join(".").join("open.pdf");
+        let err = commit_pdf_copy(Some(&open), &other_spelling, b"%PDF-1.4\nchanged")
+            .expect_err("open file");
+        assert!(err.contains("won't overwrite"));
+        assert!(err.contains("open"));
+        assert_eq!(fs::read(&dest).expect("read"), b"%PDF-1.4\noriginal");
+        assert!(quill_temps(dir.path()).is_empty());
+
+        let copy = dir.path().join("copy.pdf");
+        commit_pdf_copy(Some(&open), &copy, b"%PDF-1.4\ncopy").expect("different file");
+        assert_eq!(fs::read(&copy).expect("copy"), b"%PDF-1.4\ncopy");
+        assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
+
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(dir.path(), &alias).expect("alias");
+            let via_alias = alias.join("open.pdf");
+            let err = commit_pdf_copy(Some(&open), &via_alias, b"%PDF-1.4\nnope")
+                .expect_err("alias spelling");
+            assert!(err.contains("won't overwrite"));
+            assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
+        }
+
+        #[cfg(windows)]
+        {
+            let upper = dir.path().join("OPEN.PDF");
+            let err =
+                commit_pdf_copy(Some(&open), &upper, b"%PDF-1.4\nnope").expect_err("case spelling");
+            assert!(err.contains("won't overwrite"));
+            assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
+        }
+    }
+
+    #[test]
+    fn refuses_when_the_save_path_cannot_be_checked() {
+        let dir = ScratchDir::new("save-deny");
+        let dest = dir.path().join("open.pdf");
+        fs::write(&dest, b"%PDF-1.4\noriginal").expect("seed");
+        let open = dest.canonicalize().expect("canonical");
+        // A path through the file itself cannot be canonicalized, and it is not "missing".
+        let blocked = dest.join("nested.pdf");
+        let probe = blocked.canonicalize().expect_err("not a directory");
+        assert_ne!(probe.kind(), io::ErrorKind::NotFound);
+        let err = commit_pdf_copy(Some(&open), &blocked, b"%PDF-1.4\nchanged")
+            .expect_err("fail closed");
+        assert!(err.contains("won't overwrite"));
+        assert_eq!(fs::read(&dest).expect("original"), b"%PDF-1.4\noriginal");
+        assert!(quill_temps(dir.path()).is_empty());
+
+        let fresh = dir.path().join("fresh.pdf");
+        commit_pdf_copy(Some(&open), &fresh, b"%PDF-1.4\nfresh").expect("new file");
+        assert_eq!(fs::read(&fresh).expect("fresh"), b"%PDF-1.4\nfresh");
+    }
+
+    #[test]
+    fn allows_a_save_elsewhere_when_the_open_original_was_deleted() {
+        let dir = ScratchDir::new("save-gone");
+        let open = dir.path().join("open.pdf");
+        fs::write(&open, b"%PDF-1.4\noriginal").expect("seed");
+        let open_canon = open.canonicalize().expect("canonical");
+        fs::remove_file(&open).expect("delete original");
+        let probe = open_canon.canonicalize().expect_err("gone");
+        assert_eq!(probe.kind(), io::ErrorKind::NotFound);
+
+        let dest = dir.path().join("copy.pdf");
+        fs::write(&dest, b"%PDF-1.4\nold").expect("seed dest");
+        commit_pdf_copy(Some(&open_canon), &dest, b"%PDF-1.4\nedits").expect("save elsewhere");
+        assert_eq!(fs::read(&dest).expect("dest"), b"%PDF-1.4\nedits");
+        assert!(!open.exists());
+    }
+
+    #[test]
+    fn an_older_open_file_note_does_not_replace_a_newer_one() {
+        let mut open = OpenDocument {
+            generation: 0,
+            path: None,
+            saves: 0,
+        };
+        let first = PathBuf::from("/tmp/a.pdf");
+        let second = PathBuf::from("/tmp/b.pdf");
+        remember_open(&mut open, 2, Some(second.clone()), false);
+        remember_open(&mut open, 1, Some(first), false);
+        assert_eq!(open.path.as_deref(), Some(second.as_path()));
+        remember_open(&mut open, 3, None, false);
+        assert_eq!(open.path, None);
+    }
+
+    #[test]
+    fn a_failed_open_note_clears_the_previous_file() {
+        let mut open = OpenDocument {
+            generation: 1,
+            path: Some(PathBuf::from("/tmp/old.pdf")),
+            saves: 0,
+        };
+        remember_open(&mut open, 2, None, true);
+        assert_eq!(open.path, None);
+        assert_eq!(open.generation, 2);
+        remember_open(&mut open, 4, Some(PathBuf::from("/tmp/new.pdf")), false);
+        remember_open(&mut open, 3, None, true);
+        assert_eq!(
+            open.path.as_deref(),
+            Some(Path::new("/tmp/new.pdf"))
+        );
+    }
+
+    #[test]
+    fn a_close_during_save_keeps_the_open_file() {
+        let kept = PathBuf::from("/tmp/open.pdf");
+        let mut open = OpenDocument {
+            generation: 1,
+            path: Some(kept.clone()),
+            saves: 1,
+        };
+        remember_open(&mut open, 2, None, false);
+        assert_eq!(open.path.as_deref(), Some(kept.as_path()));
+        assert_eq!(open.generation, 2);
+        open.saves = 0;
+        remember_open(&mut open, 3, None, false);
+        assert_eq!(open.path, None);
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path =
+                std::env::temp_dir().join(format!("quill-{label}-{}-{nanos}", std::process::id()));
+            fs::create_dir_all(&path).expect("scratch dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn quill_temps(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("list")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".quilltmp"))
+            })
+            .collect()
     }
 }
