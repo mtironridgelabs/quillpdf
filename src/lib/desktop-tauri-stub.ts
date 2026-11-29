@@ -1,6 +1,6 @@
 /**
- * Stand-in for @tauri-apps imports during the web/Vercel build.
- * The web bundle never calls these. The desktop build uses the real packages.
+ * Stand-in for @tauri-apps imports during the browser build.
+ * The browser bundle never calls these. The desktop build uses the real packages.
  */
 
 export function save(): Promise<null> {
@@ -21,4 +21,17 @@ export function invoke(): Promise<never> {
 
 export function listen(): Promise<() => void> {
   return Promise.resolve(() => {});
+}
+
+export function getCurrentWindow() {
+  return {
+    destroy(): Promise<void> {
+      return Promise.resolve();
+    },
+    onCloseRequested(
+      _handler: (event: { preventDefault: () => void }) => void,
+    ): Promise<() => void> {
+      return Promise.resolve(() => {});
+    },
+  };
 }

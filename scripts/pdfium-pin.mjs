@@ -64,8 +64,20 @@ export function assertSha256(label, bytes, expected) {
   }
 }
 
+const TAR_COMPONENT = /^[A-Za-z0-9._-]+$/;
+
+function hasControlChar(entry) {
+  for (let i = 0; i < entry.length; i++) {
+    const code = entry.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 /**
- * Reject tar members that would write outside the scratch directory.
+ * Reject tar members that would write outside the scratch directory, or that
+ * tar could treat as a flag or a glob. A directory entry may end with one
+ * slash. A leading ./ is the prefix some tar builds store; ../ is not.
  * Called only after the archive hash matches, and again before extract.
  */
 export function assertSafeTarPaths(entries) {
@@ -73,11 +85,26 @@ export function assertSafeTarPaths(entries) {
     throw new Error("PDFium archive listing is missing.");
   }
   for (const entry of entries) {
-    if (typeof entry !== "string" || entry.length === 0) {
-      throw new Error("PDFium archive listing has an empty path.");
+    if (typeof entry !== "string" || entry.length === 0 || entry.length > 512) {
+      throw new Error("PDFium archive listing has an empty or oversized path.");
     }
-    const name = entry.replaceAll("\\", "/");
-    if (name.startsWith("/") || /^[A-Za-z]:/.test(name) || name.split("/").includes("..")) {
+    if (hasControlChar(entry)) {
+      throw new Error(`PDFium archive has an unsafe path: ${entry}`);
+    }
+    let name = entry.replaceAll("\\", "/");
+    while (name.startsWith("./")) name = name.slice(2);
+    if (name.startsWith("/") || name.startsWith("-") || name.includes(":")) {
+      throw new Error(`PDFium archive has an unsafe path: ${entry}`);
+    }
+    const parts = name.split("/");
+    const last = parts[parts.length - 1];
+    const components = last === "" ? parts.slice(0, -1) : parts;
+    if (
+      components.length === 0 ||
+      components.some(
+        (part) => part === "" || part === "." || part === ".." || !TAR_COMPONENT.test(part),
+      )
+    ) {
       throw new Error(`PDFium archive has an unsafe path: ${entry}`);
     }
   }

@@ -1,12 +1,22 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { runFetch } from "./fetch-pdfium.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
+import { assertHttpsUrl, isDirectRun, runFetch } from "./fetch-pdfium.mjs";
 import {
   assertPin,
+  assertSafeTarPaths,
   fetchPinnedPdfium,
   loadPin,
   pdfiumArchiveUrl,
@@ -30,6 +40,12 @@ test("the committed pin is the only version and hash", () => {
   assert.equal(script.includes('const version = "'), false);
   assert.equal(script.includes("too small"), false);
   assert.equal(script.includes("1_000_000"), false);
+  assert.match(script, /--proto",\s*"=https"/);
+  assert.match(script, /--proto-redir",\s*"=https"/);
+  assert.match(script, /--connect-timeout/);
+  assert.match(script, /--max-time/);
+  assert.match(script, /discardUnverified\(dllDest\)/);
+  assert.match(script, /realpathSync/);
 });
 
 test("a pin that repeats one hash or uses uppercase hex is rejected", () => {
@@ -288,3 +304,183 @@ test("runFetch deletes a leftover DLL when the download itself fails", () => {
   );
   assert.equal(existsSync(dest), false);
 });
+
+test("runFetch removes an existing DLL before the download starts", () => {
+  const dir = workspace();
+  const dest = join(dir, "pdfium.dll");
+  writeFileSync(dest, "stale unverified dll");
+  const archive = Buffer.from("official-archive");
+  const dll = Buffer.from("official-dll");
+  const pinPath = join(dir, "pdfium-pin.json");
+  writeFileSync(
+    pinPath,
+    JSON.stringify({
+      chromium: "8165",
+      archiveSha256: sha256Hex(archive),
+      dllSha256: sha256Hex(dll),
+    }),
+  );
+  let existedDuringDownload = true;
+  runFetch({
+    pinPath,
+    dest,
+    download(_url, archivePath) {
+      existedDuringDownload = existsSync(dest);
+      writeFileSync(archivePath, archive);
+    },
+    listEntries: () => ["bin/pdfium.dll"],
+    extractDll: () => dll,
+  });
+  assert.equal(existedDuringDownload, false);
+  assert.deepEqual(readFileSync(dest), dll);
+});
+
+test("a PDFium download URL must be https", () => {
+  assert.equal(
+    assertHttpsUrl("https://github.com/bblanchon/pdfium-binaries/releases/download/x.tgz"),
+    "https://github.com/bblanchon/pdfium-binaries/releases/download/x.tgz",
+  );
+  assert.throws(() => assertHttpsUrl("http://example.com/pdfium.tgz"), /HTTPS/);
+  assert.throws(() => assertHttpsUrl("file:///tmp/pdfium.tgz"), /HTTPS/);
+  assert.throws(() => assertHttpsUrl("not a url"), /not a valid URL/);
+});
+
+test("tar paths from the pinned archive shape are accepted and escapes are not", () => {
+  assertSafeTarPaths([
+    "LICENSE",
+    "bin/",
+    "bin/pdfium.dll",
+    "./include/fpdfview.h.orig",
+    "include/cpp/fpdf_scopers.h",
+    "licenses/dragonbox-Apache2-LLVM.txt",
+    "lib/pdfium.dll.lib",
+  ]);
+  for (const entry of [
+    "../pdfium.dll",
+    "/bin/pdfium.dll",
+    "C:/pdfium.dll",
+    "bin/../../pdfium.dll",
+    "bin//pdfium.dll",
+    "bin/./pdfium.dll",
+    "bin\\..\\pdfium.dll",
+    "*",
+    "bin/pdfium.dll:stream",
+    "-rf",
+    "bin/pdfium.dll\0extra",
+  ]) {
+    assert.throws(() => assertSafeTarPaths([entry]), /unsafe path|empty or oversized/, entry);
+  }
+});
+
+test("isDirectRun follows the real script path and refuses a same-named mismatch", () => {
+  const script = join(root, "scripts", "fetch-pdfium.mjs");
+  const metaUrl = pathToFileURL(script).href;
+  assert.equal(isDirectRun(script, metaUrl), true);
+  const dir = workspace();
+  const link = join(dir, "linked.mjs");
+  try {
+    symlinkSync(script, link);
+    assert.equal(isDirectRun(link, metaUrl), true);
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? error.code : "";
+    if (process.platform !== "win32" || code !== "EPERM") throw error;
+  }
+  assert.equal(isDirectRun(join(root, "scripts", "fetch-pdfium.test.mjs"), metaUrl), false);
+  assert.equal(isDirectRun(join(dir, "missing.js"), metaUrl), false);
+  const sameName = join(dir, "fetch-pdfium.mjs");
+  writeFileSync(sameName, "// not the fetcher\n");
+  assert.throws(() => isDirectRun(sameName, metaUrl), /Refusing to exit without fetching/);
+  assert.throws(
+    () => isDirectRun(join(dir, "gone", "fetch-pdfium.mjs"), metaUrl),
+    /Refusing to exit without fetching/,
+  );
+});
+
+test("runFetch extracts pdfium.dll with the system tar", () => {
+  const dir = workspace();
+  const payload = Buffer.from("%PDF-1.4\nnot-a-real-dll-but-bytes");
+  const stage = join(dir, "stage");
+  mkdirSync(join(stage, "bin"), { recursive: true });
+  writeFileSync(join(stage, "bin", "pdfium.dll"), payload);
+  writeFileSync(join(stage, "LICENSE"), "license\n");
+  const archivePath = join(dir, "pdfium.tgz");
+  execFileSync("tar", ["-czf", archivePath, "-C", stage, "bin", "LICENSE"]);
+  const archive = readFileSync(archivePath);
+  const dest = join(dir, "out", "pdfium.dll");
+  const pinPath = join(dir, "pdfium-pin.json");
+  writeFileSync(
+    pinPath,
+    JSON.stringify({
+      chromium: "8165",
+      archiveSha256: sha256Hex(archive),
+      dllSha256: sha256Hex(payload),
+    }),
+  );
+  const pin = runFetch({
+    pinPath,
+    dest,
+    download(_url, target) {
+      writeFileSync(target, archive);
+    },
+  });
+  assert.equal(pin.chromium, "8165");
+  assert.deepEqual(readFileSync(dest), payload);
+});
+
+test("runFetch rejects a tar symlink member with the system tar", () => {
+  const dir = workspace();
+  const dest = join(dir, "pdfium.dll");
+  writeFileSync(dest, "stale");
+  const archive = gzipSync(ustarSymlink("bin/pdfium.dll", "../outside.bin"));
+  const pinPath = join(dir, "pdfium-pin.json");
+  writeFileSync(
+    pinPath,
+    JSON.stringify({
+      chromium: "8165",
+      archiveSha256: sha256Hex(archive),
+      dllSha256: sha256Hex(Buffer.from("not the dll")),
+    }),
+  );
+  assert.throws(
+    () =>
+      runFetch({
+        pinPath,
+        dest,
+        download(_url, target) {
+          writeFileSync(target, archive);
+        },
+      }),
+    (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (process.platform === "win32") {
+        assert.match(message, /not a regular file|unsafe path|escapes the scratch|Command failed/);
+      } else {
+        assert.match(message, /not a regular file/);
+      }
+      return true;
+    },
+  );
+  assert.equal(existsSync(dest), false);
+});
+
+function ustarSymlink(name, linkname) {
+  const header = Buffer.alloc(512, 0);
+  const write = (value, offset, length) => {
+    header.write(value, offset, length, "utf8");
+  };
+  write(name, 0, 100);
+  write("0000777\0", 100, 8);
+  write("0000000\0", 108, 8);
+  write("0000000\0", 116, 8);
+  write("00000000000\0", 124, 12);
+  write("00000000000\0", 136, 12);
+  header.fill(0x20, 148, 156);
+  header[156] = "2".charCodeAt(0);
+  write(linkname, 157, 100);
+  write("ustar\0", 257, 6);
+  write("00", 263, 2);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8);
+  return Buffer.concat([header, Buffer.alloc(1024)]);
+}

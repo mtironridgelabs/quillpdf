@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Vite dev server for `tauri dev`. Port 1420, loopback only, so it does not
- * take the web preview's 0.0.0.0:8080.
+ * take the browser dev server's 127.0.0.1:8080.
  */
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";

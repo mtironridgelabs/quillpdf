@@ -6,9 +6,9 @@
  * and the two SHA-256 digests. This script downloads that exact
  * pdfium-win-x64.tgz from bblanchon/pdfium-binaries, checks the archive,
  * extracts bin/pdfium.dll, checks the DLL, and only then writes
- * src-tauri/resources/pdfium.dll. A mismatch, a bad pin, or a failed
- * download deletes that DLL and exits non-zero. A previous file is not
- * reused. A size check is not a substitute for the hash.
+ * src-tauri/resources/pdfium.dll. Any DLL already at that path is deleted
+ * before the download. A mismatch, a bad pin, or a failed download deletes
+ * that DLL and exits non-zero. A size check is not a substitute for the hash.
  *
  * To bump the pin, follow the PDFium steps in the README, then run this
  * script. The release workflow runs it before the installer is signed.
@@ -26,10 +26,10 @@
  * bindings.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   assertSafeTarPaths,
   discardUnverified,
@@ -42,11 +42,17 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const pinPath = join(root, "scripts", "pdfium-pin.json");
 const dest = join(root, "src-tauri", "resources", "pdfium.dll");
 
+const CURL_CONNECT_TIMEOUT_SECONDS = "20";
+const CURL_MAX_TIME_SECONDS = "180";
+
 export function runFetch({ pinPath: pinFile, dest: dllDest, download, listEntries, extractDll }) {
   let scratch;
   try {
+    // Drop a previous DLL before any network call. A failed or killed
+    // download must not leave the last file in place for the bundler.
+    discardUnverified(dllDest);
     const pin = loadPin(pinFile);
-    const url = pdfiumArchiveUrl(pin);
+    const url = assertHttpsUrl(pdfiumArchiveUrl(pin));
     scratch = mkdtempSync(join(tmpdir(), `quill-pdfium-${pin.chromium}-`));
     const archivePath = join(scratch, "pdfium.tgz");
     const downloadArchive = download ?? downloadWithCurl;
@@ -70,8 +76,41 @@ export function runFetch({ pinPath: pinFile, dest: dllDest, download, listEntrie
   }
 }
 
+export function assertHttpsUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(String(url));
+  } catch {
+    throw new Error("PDFium download URL is not a valid URL.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("PDFium download must use HTTPS.");
+  }
+  return parsed.href;
+}
+
 function downloadWithCurl(url, archivePath) {
-  execFileSync("curl", ["-fsSL", "--retry", "3", "-o", archivePath, url], { stdio: "inherit" });
+  const href = assertHttpsUrl(url);
+  execFileSync(
+    "curl",
+    [
+      "-fsSL",
+      "--retry",
+      "3",
+      "--connect-timeout",
+      CURL_CONNECT_TIMEOUT_SECONDS,
+      "--max-time",
+      CURL_MAX_TIME_SECONDS,
+      "--proto",
+      "=https",
+      "--proto-redir",
+      "=https",
+      "-o",
+      archivePath,
+      href,
+    ],
+    { stdio: "inherit" },
+  );
 }
 
 function listTarEntries(archivePath) {
@@ -84,21 +123,84 @@ function extractTarEntry(archivePath, scratch, entry) {
   execFileSync("tar", ["-xzf", archivePath, "-C", scratch, "--no-same-owner", entry], {
     stdio: "inherit",
   });
-  const rootDir = resolve(scratch);
+  return readExtractedFile(scratch, entry);
+}
+
+function readExtractedFile(scratch, entry) {
+  const rootDir = realpathSync(scratch);
   const target = resolve(scratch, entry);
-  const rel = relative(rootDir, target);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+  if (escapesRoot(rootDir, target)) {
     throw new Error(`PDFium archive path escapes the scratch directory: ${entry}`);
   }
-  return readFileSync(target);
+  let info;
+  try {
+    info = lstatSync(target);
+  } catch (error) {
+    throw new Error(
+      `PDFium archive did not extract ${entry}: ${error instanceof Error ? error.message : error}`,
+    );
+  }
+  if (!info.isFile()) {
+    throw new Error(`PDFium archive member is not a regular file: ${entry}`);
+  }
+  const real = realpathSync(target);
+  if (escapesRoot(rootDir, real)) {
+    throw new Error(`PDFium archive path escapes the scratch directory: ${entry}`);
+  }
+  return readFileSync(real);
 }
 
-function isDirectRun() {
-  const entry = process.argv[1];
-  return Boolean(entry) && import.meta.url === pathToFileURL(entry).href;
+function escapesRoot(rootDir, target) {
+  const rel = relative(rootDir, target);
+  if (rel === "") return true;
+  return isAbsolute(rel) || rel.split(/[/\\]/).includes("..");
 }
 
-if (isDirectRun()) {
+/**
+ * True when this file is the program Node was asked to run.
+ * Real paths, so a relative argv, a symlink, or a Windows drive-letter
+ * difference still counts. A path that looks like this script but does
+ * not resolve to it throws, so the process cannot exit 0 without fetching.
+ */
+export function isDirectRun(entry = process.argv[1], metaUrl = import.meta.url) {
+  if (!entry) return false;
+  const selfPath = fileURLToPath(metaUrl);
+  let entryReal;
+  let selfReal;
+  try {
+    entryReal = realpathSync(resolve(entry));
+    selfReal = realpathSync(selfPath);
+  } catch (error) {
+    if (basename(entry) === basename(selfPath)) {
+      throw new Error(
+        `Refusing to exit without fetching PDFium. Could not resolve ${entry}: ${error instanceof Error ? error.message : error}`,
+      );
+    }
+    return false;
+  }
+  if (samePath(entryReal, selfReal)) return true;
+  if (basename(entryReal) === basename(selfReal)) {
+    throw new Error(
+      `Refusing to exit without fetching PDFium. Invoked ${entryReal}, which is not ${selfReal}.`,
+    );
+  }
+  return false;
+}
+
+function samePath(left, right) {
+  if (process.platform === "win32") return left.toLowerCase() === right.toLowerCase();
+  return left === right;
+}
+
+function runIfInvoked() {
+  let direct = false;
+  try {
+    direct = isDirectRun();
+  } catch (error) {
+    console.error(`[fetch-pdfium] ${error instanceof Error ? error.message : error}`);
+    process.exit(1);
+  }
+  if (!direct) return;
   try {
     const pin = runFetch({ pinPath, dest });
     console.log(`[fetch-pdfium] wrote ${dest} (chromium/${pin.chromium}, hashes matched)`);
@@ -107,3 +209,5 @@ if (isDirectRun()) {
     process.exit(1);
   }
 }
+
+runIfInvoked();

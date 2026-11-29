@@ -25,7 +25,7 @@ export default defineConfig(({ command, isPreview }) => ({
       }
     : {}),
   server: {
-    host: desktopBuild ? "127.0.0.1" : "0.0.0.0",
+    host: "127.0.0.1",
     port: desktopBuild ? 1420 : 8080,
     strictPort: true,
   },
@@ -36,17 +36,18 @@ export default defineConfig(({ command, isPreview }) => ({
   },
   resolve: {
     tsconfigPaths: true,
-    // The Vercel install omits devDependencies, so the browser build must not
-    // resolve @tauri-apps. Desktop builds (QUILL_DESKTOP=1) use the real packages.
+    // The browser build does not ship the Windows shell. Stub every
+    // @tauri-apps import the editor has, including @tauri-apps/api/window.
+    // Desktop builds (QUILL_DESKTOP=1) use the real packages.
     ...(desktopBuild
       ? {}
       : {
           alias: [
-            { find: "@tauri-apps/plugin-dialog", replacement: desktopTauriStub },
             { find: "@tauri-apps/plugin-updater", replacement: desktopTauriStub },
             { find: "@tauri-apps/plugin-process", replacement: desktopTauriStub },
             { find: "@tauri-apps/api/core", replacement: desktopTauriStub },
             { find: "@tauri-apps/api/event", replacement: desktopTauriStub },
+            { find: "@tauri-apps/api/window", replacement: desktopTauriStub },
           ],
         }),
   },
