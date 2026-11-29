@@ -20,6 +20,7 @@ import {
 import { Toaster, toast } from "sonner";
 import * as Dialog from "@radix-ui/react-dialog";
 import { InsertDialog } from "@/components/quire/insert-dialog";
+import { LicensesDialog } from "@/components/quire/licenses-dialog";
 import { LockedSaveDialog, type LockedChoice } from "@/components/quire/locked-save-dialog";
 import { LockedPagesDialog } from "@/components/quire/locked-pages-dialog";
 import { Sidebar } from "@/components/quire/sidebar";
@@ -187,6 +188,7 @@ export function Reader() {
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState<HeldNote[]>([]);
   const [answerDrop, setAnswerDrop] = useState<AnswerDrop | null>(null);
+  const [licensesOpen, setLicensesOpen] = useState(false);
 
   pageRef.current = page;
   presentingRef.current = presenting;
@@ -195,7 +197,7 @@ export function Reader() {
   fieldValuesRef.current = fieldValues;
   notesRef.current = notes;
   dialogRef.current =
-    answerDrop !== null || leaving || pending !== null || askDefaultApps || lockedPrompt || pageLock || insertOpen;
+    answerDrop !== null || leaving || pending !== null || askDefaultApps || lockedPrompt || pageLock || insertOpen || licensesOpen;
   const numPages = doc?.pdf.numPages ?? 0;
 
   const goTo = useCallback((next: number) => {
@@ -1096,6 +1098,11 @@ export function Reader() {
                 {updating ? "Checking…" : "Update"}
               </button>
             ) : null}
+            {!doc ? (
+              <button type="button" className="q-btn" onClick={() => setLicensesOpen(true)}>
+                Licenses
+              </button>
+            ) : null}
             {doc ? (
               <>
                 <span className="q-group">
@@ -1517,6 +1524,7 @@ export function Reader() {
           void releaseLocked(choice === "flatten");
         }}
       />
+      <LicensesDialog open={licensesOpen} onClose={() => setLicensesOpen(false)} />
       <Toaster position="bottom-center" toastOptions={{ className: "q-toast" }} />
     </div>
   );
