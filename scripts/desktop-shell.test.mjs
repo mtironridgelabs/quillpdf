@@ -16,6 +16,19 @@ function read(path) {
   return readFileSync(join(root, path), "utf8");
 }
 
+function assertPinnedActions(workflow) {
+  const lines = workflow.split(/\r?\n/);
+  let uses = 0;
+  for (const line of lines) {
+    const match = line.match(/uses:\s*(\S+)/);
+    if (!match) continue;
+    uses += 1;
+    assert.match(match[1], /@[0-9a-f]{40}$/, match[1]);
+    assert.match(line, /#\s*(v[\d.]+|stable)\s*$/);
+  }
+  assert.ok(uses > 0);
+}
+
 describe("desktop shell contract", () => {
   const conf = JSON.parse(read(UPDATER_CONF_FILE));
   const pkg = JSON.parse(read("package.json"));
@@ -58,6 +71,32 @@ describe("desktop shell contract", () => {
       "https://github.com/mtironridgelabs/quillpdf/releases/latest/download/latest.json",
     ]);
     assert.equal(UPDATER_PUBKEY_PATH, "plugins.updater.pubkey");
+  });
+
+  it("binds the dev server to loopback", () => {
+    assert.match(pkg.scripts.dev, /--host 127\.0\.0\.1/);
+    assert.equal(pkg.scripts.dev.includes("0.0.0.0"), false);
+    const vite = read("vite.config.ts");
+    assert.match(vite, /host: "127\.0\.0\.1"/);
+    assert.equal(vite.includes("0.0.0.0"), false);
+    assert.match(vite, /@tauri-apps\/api\/window/);
+  });
+
+  it("pins every GitHub Action to a commit and fetches PDFium before publishing", () => {
+    const fetchAt = release.indexOf("scripts/fetch-pdfium.mjs");
+    const actionAt = release.search(/tauri-apps\/tauri-action@[0-9a-f]{40}/);
+    assert.ok(fetchAt > 0);
+    assert.ok(actionAt > fetchAt);
+    assertPinnedActions(release);
+    assertPinnedActions(read(".github/workflows/ci.yml"));
+  });
+
+  it("runs the PDFium fetch and the Windows shell tests on windows-latest", () => {
+    const ci = read(".github/workflows/ci.yml");
+    assert.match(ci, /windows-latest/);
+    assert.match(ci, /node scripts\/fetch-pdfium\.mjs/);
+    assert.match(ci, /scripts\/fetch-pdfium\.test\.mjs/);
+    assert.match(ci, /cargo test --locked --manifest-path src-tauri\/Cargo\.toml/);
   });
 
   it("publishes a Windows release only after the pubkey and signing secret are real", () => {
