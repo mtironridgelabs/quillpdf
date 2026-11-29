@@ -249,15 +249,23 @@ fn commit_pdf_copy(open: Option<&Path>, destination: &Path, bytes: &[u8]) -> Res
 }
 
 /// Canonical paths, so `C:\Docs\a.pdf` and `C:\docs\A.PDF` are the same file.
-/// A missing destination is a new file. A missing open original cannot be that destination,
-/// so the edits can still be saved. Any other failure to resolve either path refuses the save.
+/// A missing destination is a new file when its parent folder exists. A path
+/// through the open file (`open.pdf\nested.pdf`) is NotFound on Windows and
+/// not-a-directory on Unix; that is not a new file. A missing open original
+/// cannot be that destination, so the edits can still be saved. Any other
+/// failure to resolve either path refuses the save.
 fn refuse_open_original(open: Option<&Path>, destination: &Path) -> Result<(), String> {
     let Some(open) = open.filter(|path| !path.as_os_str().is_empty()) else {
         return Ok(());
     };
     let dest_canon = match destination.canonicalize() {
         Ok(path) => path,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                && missing_destination_is_a_new_file(destination) =>
+        {
+            return Ok(());
+        }
         Err(_) => return Err(OPEN_ORIGINAL.to_string()),
     };
     let open_canon = match open.canonicalize() {
@@ -270,6 +278,24 @@ fn refuse_open_original(open: Option<&Path>, destination: &Path) -> Result<(), S
     } else {
         Ok(())
     }
+}
+
+/// True when `path` is absent and the first existing ancestor is a directory.
+/// `file.pdf/nested.pdf` is not a new file: the ancestor is the file itself.
+fn missing_destination_is_a_new_file(path: &Path) -> bool {
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if parent.as_os_str().is_empty() || parent == cursor {
+            break;
+        }
+        match parent.metadata() {
+            Ok(meta) if meta.is_dir() => return true,
+            Ok(_) => return false,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => cursor = parent,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn write_pdf_atomically(destination: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1131,10 +1157,10 @@ mod tests {
         let dest = dir.path().join("open.pdf");
         fs::write(&dest, b"%PDF-1.4\noriginal").expect("seed");
         let open = dest.canonicalize().expect("canonical");
-        // A path through the file itself cannot be canonicalized, and it is not "missing".
+        // A path through the file itself is not a new file. Unix reports
+        // not-a-directory. Windows reports NotFound. Both refuse the save.
         let blocked = dest.join("nested.pdf");
-        let probe = blocked.canonicalize().expect_err("not a directory");
-        assert_ne!(probe.kind(), io::ErrorKind::NotFound);
+        assert!(blocked.canonicalize().is_err(), "a file is not a directory");
         let err =
             commit_pdf_copy(Some(&open), &blocked, b"%PDF-1.4\nchanged").expect_err("fail closed");
         assert!(err.contains("won't overwrite"));
