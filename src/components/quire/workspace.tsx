@@ -56,9 +56,23 @@ export function Workspace() {
   const [dragging, setDragging] = useState(false);
   const [askDefaultApps, setAskDefaultApps] = useState(false);
   const [licensesOpen, setLicensesOpen] = useState(false);
+  const workspaceModal = useRef(false);
+  workspaceModal.current = askDefaultApps || licensesOpen;
   const [updating, setUpdating] = useState(false);
+  const heldOpens = useRef<LaunchFile[]>([]);
+  const protectChain = useRef(Promise.resolve());
 
-  const ingest = useCallback((name: string, bytes: Uint8Array, sourcePath: string | null) => {
+  const protect = useCallback((paths: readonly (string | null)[]) => {
+    const note = ++generation.current;
+    const task = protectChain.current.then(() => noteOpenPdf(paths, note));
+    protectChain.current = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    return task;
+  }, []);
+
+  const commitOpen = useCallback((name: string, bytes: Uint8Array, sourcePath: string | null) => {
     const id = crypto.randomUUID();
     setSession((current) => {
       const result = openFile(current, { name, sourcePath }, id);
@@ -66,6 +80,27 @@ export function Workspace() {
       return result.session;
     });
   }, []);
+
+  const flushHeld = useCallback(() => {
+    const active = handles.current.get(sessionRef.current.activeId ?? "");
+    if (active?.isBusy()) return;
+    const next = heldOpens.current.shift();
+    if (!next) return;
+    commitOpen(next.name, next.bytes, next.sourcePath);
+  }, [commitOpen]);
+
+  const ingest = useCallback(
+    (name: string, bytes: Uint8Array, sourcePath: string | null) => {
+      const active = handles.current.get(sessionRef.current.activeId ?? "");
+      if (active?.isBusy()) {
+        heldOpens.current.push({ name, bytes, sourcePath });
+        toast("Quill will open that PDF when this one finishes.");
+        return;
+      }
+      commitOpen(name, bytes, sourcePath);
+    },
+    [commitOpen],
+  );
 
   const ingestFile = useCallback(
     async (file: File) => {
@@ -101,8 +136,9 @@ export function Workspace() {
 
   useEffect(() => {
     const id = pendingClose.current;
-    if (!id || session.activeId !== id) return;
+    if (!id) return;
     pendingClose.current = null;
+    if (session.activeId !== id) return;
     void handles.current.get(id)?.confirmLeave("document");
   }, [session.activeId]);
 
@@ -115,13 +151,12 @@ export function Workspace() {
 
   const pathKey = openPaths(session).join("\n");
   useEffect(() => {
-    const note = ++generation.current;
-    void noteOpenPdf(openPaths(sessionRef.current), note).catch((error) => {
+    void protect(openPaths(sessionRef.current)).catch((error) => {
       toast.error(
         invokeMessage(error, "Quill couldn't protect the original PDF from being overwritten."),
       );
     });
-  }, [pathKey]);
+  }, [pathKey, protect]);
 
   useEffect(() => {
     if (shouldPromptForDefaultApps()) setAskDefaultApps(true);
@@ -175,7 +210,7 @@ export function Workspace() {
         shiftKey: event.shiftKey,
         altKey: event.altKey,
       });
-      if (!command || dialogRef.current) return;
+      if (!command || dialogRef.current || workspaceModal.current) return;
       const active = handles.current.get(sessionRef.current.activeId ?? "");
       if (active?.isBusy()) return;
       if (command === "close" && !sessionRef.current.activeId) return;
@@ -218,11 +253,19 @@ export function Workspace() {
               ];
               for (const tab of dirtyTabs) {
                 setSession((current) => activateTab(current, tab.id));
+                await new Promise((resolve) => {
+                  requestAnimationFrame(() => resolve(undefined));
+                });
                 const result = await handles.current.get(tab.id)?.confirmLeave("window");
                 if (result !== "discarded" && result !== "saved") return;
               }
               allowClose.current = true;
-              await destroyWindow();
+              try {
+                await destroyWindow();
+              } catch (error) {
+                allowClose.current = false;
+                toast.error(error instanceof Error ? error.message : "Couldn't close Quill.");
+              }
             } finally {
               closingWindow.current = false;
             }
@@ -346,10 +389,17 @@ export function Workspace() {
               active={tab.id === session.activeId}
               launch={launches.current.get(tab.id) ?? null}
               onOpenFile={ingest}
+              onDragEnd={() => setDragging(false)}
+              onBusy={(isBusy) => {
+                if (sessionRef.current.activeId === tab.id && !isBusy) flushHeld();
+              }}
               onDirty={(dirty) => setSession((current) => markDirty(current, tab.id, dirty))}
-              onIdentity={(name, sourcePath) =>
-                setSession((current) => renameTab(current, tab.id, name, sourcePath))
-              }
+              onIdentity={async (name, sourcePath) => {
+                const next = renameTab(sessionRef.current, tab.id, name, sourcePath);
+                sessionRef.current = next;
+                setSession(next);
+                await protect(openPaths(next));
+              }}
               onEditor={(editor) => setSession((current) => patchEditor(current, tab.id, editor))}
               onClosed={() => {
                 launches.current.delete(tab.id);
@@ -421,6 +471,8 @@ function TabPane({
   active,
   launch,
   onOpenFile,
+  onDragEnd,
+  onBusy,
   onDirty,
   onIdentity,
   onEditor,
@@ -434,8 +486,10 @@ function TabPane({
   active: boolean;
   launch: LaunchFile | null;
   onOpenFile: (name: string, bytes: Uint8Array, sourcePath: string | null) => void;
+  onDragEnd: () => void;
+  onBusy: (busy: boolean) => void;
   onDirty: (dirty: boolean) => void;
-  onIdentity: (name: string, sourcePath: string | null) => void;
+  onIdentity: (name: string, sourcePath: string | null) => void | Promise<void>;
   onEditor: (editor: EditorSnapshot) => void;
   onClosed: () => void;
   onLoadFailed: () => void;
@@ -459,6 +513,8 @@ function TabPane({
         active={active}
         launch={file.current}
         onOpenFile={onOpenFile}
+        onDragEnd={onDragEnd}
+        onBusy={onBusy}
         onDirty={onDirty}
         onIdentity={onIdentity}
         onEditor={onEditor}

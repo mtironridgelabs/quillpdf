@@ -53,6 +53,7 @@ import {
 } from "@/lib/page-answers";
 import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
 import { invokeMessage } from "@/lib/invoke-message";
+import { leaveAfterSave } from "@/lib/leave-prompt";
 import {
   MAX_PDF_BYTES,
   PDF_TOO_LARGE,
@@ -117,8 +118,10 @@ type ReaderProps = {
   hosted?: boolean;
   onOpenFile?: (name: string, bytes: Uint8Array, sourcePath: string | null) => void;
   onDirty?: (dirty: boolean) => void;
-  onIdentity?: (name: string, sourcePath: string | null) => void;
+  onIdentity?: (name: string, sourcePath: string | null) => void | Promise<void>;
   onEditor?: (editor: EditorSnapshot) => void;
+  onDragEnd?: () => void;
+  onBusy?: (busy: boolean) => void;
   onClosed?: () => void;
   onChrome?: (visible: boolean) => void;
   onDialog?: (open: boolean) => void;
@@ -187,6 +190,8 @@ export function Reader({
   onDirty,
   onIdentity,
   onEditor,
+  onDragEnd,
+  onBusy,
   onClosed,
   onChrome,
   onDialog,
@@ -233,11 +238,14 @@ export function Reader({
   const hostedRef = useRef(hosted);
   const onOpenFileRef = useRef(onOpenFile);
   const onIdentityRef = useRef(onIdentity);
+  const onDragEndRef = useRef(onDragEnd);
   const onClosedRef = useRef(onClosed);
   const onLoadFailedRef = useRef(onLoadFailed);
+  const printSlot = useRef<PrintSlot>({ frame: null, url: null });
   hostedRef.current = hosted;
   onOpenFileRef.current = onOpenFile;
   onIdentityRef.current = onIdentity;
+  onDragEndRef.current = onDragEnd;
   onClosedRef.current = onClosed;
   onLoadFailedRef.current = onLoadFailed;
   const [busy, setBusy] = useState(false);
@@ -296,66 +304,63 @@ export function Reader({
       setAnswerDrop(null);
       const generation = ++genRef.current;
       const pdf = await openPdfDocument(bytes);
-      if (generation !== genRef.current) {
-        await pdf.destroy();
-        return false;
-      }
-      let fields = false;
-      let ownerLocked = false;
+      let keep = false;
       try {
-        const objects = await pdf.getFieldObjects();
-        fields = Boolean(objects && Object.keys(objects).length > 0);
-      } catch {
-        fields = false;
-      }
-      try {
-        ownerLocked = isOwnerLocked(await pdf.getPermissions());
-      } catch {
-        ownerLocked = false;
-      }
-      if (generation !== genRef.current) {
-        await pdf.destroy();
-        return false;
-      }
-      let carriedValues: Record<string, string> = {};
-      let carriedNotes: HeldNote[] = [];
-      if (carry?.remap) {
-        const after = await fieldAnchors(pdf);
-        if (generation !== genRef.current) {
-          await pdf.destroy();
-          return false;
+        if (generation !== genRef.current) return false;
+        let fields = false;
+        let ownerLocked = false;
+        try {
+          const objects = await pdf.getFieldObjects();
+          fields = Boolean(objects && Object.keys(objects).length > 0);
+        } catch {
+          fields = false;
         }
-        carriedValues = remapAnswers(
-          carry.remap.anchors,
-          after,
-          carry.values,
-          carry.remap.destinations,
-        );
-        carriedNotes = carry.notes;
-      } else if (carry) {
-        carriedValues = carry.values;
-        carriedNotes = carry.notes;
+        try {
+          ownerLocked = isOwnerLocked(await pdf.getPermissions());
+        } catch {
+          ownerLocked = false;
+        }
+        if (generation !== genRef.current) return false;
+        let carriedValues: Record<string, string> = {};
+        let carriedNotes: HeldNote[] = [];
+        if (carry?.remap) {
+          const after = await fieldAnchors(pdf);
+          if (generation !== genRef.current) return false;
+          carriedValues = remapAnswers(
+            carry.remap.anchors,
+            after,
+            carry.values,
+            carry.remap.destinations,
+          );
+          carriedNotes = carry.notes;
+        } else if (carry) {
+          carriedValues = carry.values;
+          carriedNotes = carry.notes;
+        }
+        const previous = pdfRef.current;
+        pdfRef.current = pdf;
+        keep = true;
+        bytesRef.current = bytes;
+        nameRef.current = name;
+        setDoc({ name, pdf });
+        lockedRef.current = ownerLocked;
+        setLocked(ownerLocked);
+        setFillable(fields);
+        setFieldValues(carriedValues);
+        setNotes(carriedNotes);
+        if (!carry) {
+          setFilling(false);
+          setPlacing(false);
+        }
+        const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
+        setPage(clamped);
+        setSelected([]);
+        setScrollRequest((value) => value + 1);
+        await previous?.destroy();
+        return true;
+      } finally {
+        if (!keep) await pdf.destroy();
       }
-      const previous = pdfRef.current;
-      pdfRef.current = pdf;
-      bytesRef.current = bytes;
-      nameRef.current = name;
-      setDoc({ name, pdf });
-      lockedRef.current = ownerLocked;
-      setLocked(ownerLocked);
-      setFillable(fields);
-      setFieldValues(carriedValues);
-      setNotes(carriedNotes);
-      if (!carry) {
-        setFilling(false);
-        setPlacing(false);
-      }
-      const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
-      setPage(clamped);
-      setSelected([]);
-      setScrollRequest((value) => value + 1);
-      await previous?.destroy();
-      return true;
     },
     [],
   );
@@ -388,19 +393,13 @@ export function Reader({
         setPresenting(false);
         const shown = await show(name, bytes, 1);
         if (shown && session === sessionRef.current) {
-          if (hostedRef.current) {
-            onIdentityRef.current?.(name, sourcePath);
-          } else {
-            try {
-              await rememberOpen(sourcePath);
-            } catch (error) {
-              toast.error(
-                shownError(
-                  error,
-                  "Quill couldn't protect the original PDF from being overwritten.",
-                ),
-              );
-            }
+          try {
+            if (hostedRef.current) await onIdentityRef.current?.(name, sourcePath);
+            else await rememberOpen(sourcePath);
+          } catch (error) {
+            toast.error(
+              shownError(error, "Quill couldn't protect the original PDF from being overwritten."),
+            );
           }
         }
       } catch (error) {
@@ -659,11 +658,11 @@ export function Reader({
     const pdf = pdfRef.current;
     if (!bytes) return;
     const warn = () => {
-      printPdf(bytes);
+      printPdfInto(printSlot.current, bytes);
       toast("Printed the original file. The answers are only on screen until you save a copy.");
     };
     if (!pdf || busyRef.current) {
-      printPdf(bytes);
+      printPdfInto(printSlot.current, bytes);
       return;
     }
     let answers: Awaited<ReturnType<typeof fieldsFromValues>> = [];
@@ -672,11 +671,11 @@ export function Reader({
       answers = await fieldsFromValues(pdf, fieldValuesRef.current);
     } catch {
       if (written.length > 0 || Object.keys(fieldValuesRef.current).length > 0) warn();
-      else printPdf(bytes);
+      else printPdfInto(printSlot.current, bytes);
       return;
     }
     if (answers.length === 0 && written.length === 0) {
-      printPdf(bytes);
+      printPdfInto(printSlot.current, bytes);
       return;
     }
     busyRef.current = true;
@@ -696,7 +695,7 @@ export function Reader({
         warn();
         return;
       }
-      printPdf(saved.bytes);
+      printPdfInto(printSlot.current, saved.bytes);
     } catch {
       warn();
     } finally {
@@ -763,19 +762,16 @@ export function Reader({
         if (follow.reload) {
           const shown = await show(savedName, released.bytes, pageRef.current);
           if (shown) {
-            if (hostedRef.current) {
-              onIdentityRef.current?.(savedName, path);
-            } else {
-              try {
-                await rememberOpen(path);
-              } catch (error) {
-                toast.error(
-                  shownError(
-                    error,
-                    "Quill couldn't protect the original PDF from being overwritten.",
-                  ),
-                );
-              }
+            try {
+              if (hostedRef.current) await onIdentityRef.current?.(savedName, path);
+              else await rememberOpen(path);
+            } catch (error) {
+              toast.error(
+                shownError(
+                  error,
+                  "Quill couldn't protect the original PDF from being overwritten.",
+                ),
+              );
             }
           }
           if (lockedRef.current) {
@@ -860,6 +856,11 @@ export function Reader({
   }, []);
 
   const leaveWait = useRef<((result: LeaveResult) => void) | null>(null);
+  const leaveEpoch = useRef(0);
+
+  const releasePrint = useCallback(() => {
+    releasePrintSlot(printSlot.current);
+  }, []);
 
   const closeDoc = useCallback(() => {
     releasePrint();
@@ -894,9 +895,10 @@ export function Reader({
     void previous?.destroy();
     if (hostedRef.current) onClosedRef.current?.();
     else if (!busyRef.current) void rememberOpen(null);
-  }, [rememberOpen]);
+  }, [releasePrint, rememberOpen]);
 
   const settleLeave = useCallback((result: LeaveResult) => {
+    leaveEpoch.current += 1;
     const resolve = leaveWait.current;
     leaveWait.current = null;
     leavingRef.current = false;
@@ -977,9 +979,12 @@ export function Reader({
         done("discarded");
         return;
       }
+      const epoch = leaveEpoch.current;
       void saveCopy().then((saved) => {
-        if (saved === "saved") done("saved");
-        else if (saved === "partial") settleLeave("partial");
+        const follow = leaveAfterSave(epoch, leaveEpoch.current, saved);
+        if (follow === "ignore") return;
+        if (follow === "close") done("saved");
+        else if (follow === "partial") settleLeave("partial");
         else settleLeave("kept");
       });
     },
@@ -1050,11 +1055,6 @@ export function Reader({
     void loadBytes(launch.name, launch.bytes, launch.sourcePath);
   }, [launch, loadBytes]);
 
-  useEffect(() => {
-    if (!hosted || !active) return;
-    setScrollRequest((value) => value + 1);
-  }, [hosted, active]);
-
   const finishLeaveRef = useRef(finishLeave);
   finishLeaveRef.current = finishLeave;
   useEffect(() => {
@@ -1064,8 +1064,29 @@ export function Reader({
     setAnswerDrop(null);
     setPageLock(false);
     setLicensesOpen(false);
+    if (lockedChoice.current) {
+      const resolve = lockedChoice.current;
+      lockedChoice.current = null;
+      setLockedPrompt(false);
+      resolve("cancel");
+    }
     if (leavingRef.current) finishLeaveRef.current("keep");
   }, [active, hosted]);
+
+  useEffect(() => {
+    if (hosted && !active) return;
+    onBusy?.(busy);
+  }, [hosted, active, busy, onBusy]);
+
+  useEffect(() => {
+    const slot = printSlot.current;
+    return () => {
+      releasePrintSlot(slot);
+      const previous = pdfRef.current;
+      pdfRef.current = null;
+      void previous?.destroy();
+    };
+  }, []);
 
   const requestOpenRef = useRef(requestOpen);
   requestOpenRef.current = requestOpen;
@@ -1300,6 +1321,7 @@ export function Reader({
         event.preventDefault();
         event.stopPropagation();
         setDragging(false);
+        onDragEndRef.current?.();
         const file = event.dataTransfer.files[0];
         if (file) void readFile(file);
       }}
@@ -1414,7 +1436,12 @@ export function Reader({
             </div>
           ) : null}
           <div className="q-actions">
-            <button type="button" className="q-btn" onClick={() => openRef.current?.click()}>
+            <button
+              type="button"
+              className="q-btn"
+              disabled={busy}
+              onClick={() => openRef.current?.click()}
+            >
               <FolderOpen {...icon} />
               Open
             </button>
@@ -1852,7 +1879,9 @@ export function Reader({
               <h2>Save a copy first?</h2>
             </Dialog.Title>
             <Dialog.Description>
-              This PDF has changes that are not in a saved copy.
+              {doc
+                ? `${doc.name} has changes that are not in a saved copy.`
+                : "This PDF has changes that are not in a saved copy."}
             </Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => finishLeave("keep")}>
@@ -2078,44 +2107,43 @@ function downloadBytes(bytes: Uint8Array, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-let printFrame: HTMLIFrameElement | null = null;
-let printUrl: string | null = null;
+type PrintSlot = { frame: HTMLIFrameElement | null; url: string | null };
 
-function releasePrint() {
-  if (printFrame) {
-    printFrame.onload = null;
-    printFrame.remove();
-    printFrame = null;
+function releasePrintSlot(slot: PrintSlot) {
+  if (slot.frame) {
+    slot.frame.onload = null;
+    slot.frame.remove();
+    slot.frame = null;
   }
-  if (printUrl) {
-    URL.revokeObjectURL(printUrl);
-    printUrl = null;
+  if (slot.url) {
+    URL.revokeObjectURL(slot.url);
+    slot.url = null;
   }
 }
 
-function printPdf(bytes: Uint8Array) {
-  releasePrint();
+function printPdfInto(slot: PrintSlot, bytes: Uint8Array) {
+  releasePrintSlot(slot);
   const url = URL.createObjectURL(pdfBlob(bytes));
-  printUrl = url;
+  slot.url = url;
   const frame = document.createElement("iframe");
   frame.className = "q-print-frame";
   frame.title = "Print";
   frame.src = url;
-  printFrame = frame;
+  slot.frame = frame;
   document.body.appendChild(frame);
   frame.onload = () => {
     const win = frame.contentWindow;
     if (!win) {
       const popup = window.open(url, "_blank", "noopener");
       frame.remove();
-      if (printFrame === frame) printFrame = null;
+      if (slot.frame === frame) slot.frame = null;
       // Leave the blob URL until the popup closes, the next print, or the document closes.
       popup?.addEventListener(
         "pagehide",
         () => {
-          if (printUrl === url) {
+          if (slot.url === url) {
             URL.revokeObjectURL(url);
-            printUrl = null;
+            slot.url = null;
           }
         },
         { once: true },
@@ -2126,10 +2154,10 @@ function printPdf(bytes: Uint8Array) {
       "afterprint",
       () => {
         frame.remove();
-        if (printFrame === frame) printFrame = null;
-        if (printUrl === url) {
+        if (slot.frame === frame) slot.frame = null;
+        if (slot.url === url) {
           URL.revokeObjectURL(url);
-          printUrl = null;
+          slot.url = null;
         }
       },
       { once: true },

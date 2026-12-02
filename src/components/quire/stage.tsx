@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { PagePaint } from "@/components/quire/paint";
 import { FillLayer, type PageNote } from "@/components/quire/fill-layer";
+import { nextViewBox, pageAfterSpy, pageScale, rememberScroll } from "@/lib/stage-view";
 
 export type ViewMode = "fit-page" | "fit-width";
 
@@ -61,6 +62,10 @@ export function Stage({
   const scroller = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ w: 800, h: 600 });
   const [sizes, setSizes] = useState<Size[]>([]);
+  const boxRef = useRef(box);
+  boxRef.current = box;
+  const scrollMemory = useRef({ top: 0, left: 0 });
+  const suppressSpy = useRef(false);
 
   useEffect(() => {
     const el = scroller.current;
@@ -77,12 +82,50 @@ export function Stage({
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
+    let hidden = false;
+    let restore = 0;
+    const onScroll = () => {
+      if (suppressSpy.current) return;
+      const next = rememberScroll(
+        scrollMemory.current,
+        { w: el.clientWidth, h: el.clientHeight },
+        { top: el.scrollTop, left: el.scrollLeft },
+      );
+      scrollMemory.current = next;
+    };
+    const restoreScroll = () => {
+      el.scrollTop = scrollMemory.current.top;
+      el.scrollLeft = scrollMemory.current.left;
+    };
+    el.addEventListener("scroll", onScroll, { passive: true });
     const observer = new ResizeObserver(() => {
       const rect = el.getBoundingClientRect();
-      setBox({ w: rect.width, h: rect.height });
+      const next = nextViewBox(boxRef.current, { w: rect.width, h: rect.height });
+      if (rect.width < 1 || rect.height < 1) {
+        hidden = true;
+        return;
+      }
+      if (hidden) {
+        hidden = false;
+        suppressSpy.current = true;
+        restoreScroll();
+        window.clearTimeout(restore);
+        restore = window.setTimeout(() => {
+          restoreScroll();
+          suppressSpy.current = false;
+        }, 50);
+      }
+      if (next.w !== boxRef.current.w || next.h !== boxRef.current.h) {
+        boxRef.current = next;
+        setBox(next);
+      }
     });
     observer.observe(el);
-    return () => observer.disconnect();
+    return () => {
+      window.clearTimeout(restore);
+      el.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+    };
   }, []);
 
   useEffect(() => {
@@ -90,12 +133,18 @@ export function Stage({
     setSizes([]);
     void (async () => {
       const next: Size[] = [];
-      for (let number = 1; number <= pdf.numPages; number++) {
-        const sheet = await pdf.getPage(number);
-        const viewport = sheet.getViewport({ scale: 1 });
-        next.push({ w: viewport.width, h: viewport.height });
+      try {
+        for (let number = 1; number <= pdf.numPages; number++) {
+          if (cancelled) return;
+          const sheet = await pdf.getPage(number);
+          if (cancelled) return;
+          const viewport = sheet.getViewport({ scale: 1 });
+          next.push({ w: viewport.width, h: viewport.height });
+        }
+        if (!cancelled) setSizes(next);
+      } catch {
+        if (!cancelled) setSizes([]);
       }
-      if (!cancelled) setSizes(next);
     })();
     return () => {
       cancelled = true;
@@ -107,9 +156,12 @@ export function Stage({
 
   useEffect(() => {
     if (sizes.length === 0) return;
+    const el = scroller.current;
+    if (!el || el.clientWidth < 1 || el.clientHeight < 1) return;
     const pageNumber = String(pageRef.current);
-    const sheet = scroller.current?.querySelector<HTMLElement>(`[data-page="${pageNumber}"]`);
+    const sheet = el.querySelector<HTMLElement>(`[data-page="${pageNumber}"]`);
     sheet?.scrollIntoView({ block: scrollBlock });
+    scrollMemory.current = { top: el.scrollTop, left: el.scrollLeft };
   }, [scrollRequest, mode, pdf, scrollBlock, sizes.length]);
 
   useEffect(() => {
@@ -117,11 +169,16 @@ export function Stage({
     if (!root || sizes.length === 0) return;
     const observer = new IntersectionObserver(
       (entries) => {
+        if (suppressSpy.current || root.clientWidth < 1 || root.clientHeight < 1) return;
         const best = entries
           .filter((entry) => entry.isIntersecting)
           .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
         const number = Number((best?.target as HTMLElement | undefined)?.dataset.page);
-        if (number) onPage(number);
+        const next = pageAfterSpy(pageRef.current, number || null, {
+          w: root.clientWidth,
+          h: root.clientHeight,
+        });
+        if (next !== pageRef.current) onPage(next);
       },
       { root, threshold: [0.55] },
     );
@@ -129,14 +186,9 @@ export function Stage({
     return () => observer.disconnect();
   }, [mode, pdf, sizes.length, onPage]);
 
-  const pad = box.w < 640 ? 16 : 48;
   const scaleFor = (size: Size | undefined, fit: ViewMode) => {
-    if (!size || size.w === 0 || size.h === 0) return 1;
-    const fitted =
-      fit === "fit-page"
-        ? Math.min((box.w - pad) / size.w, (box.h - pad) / size.h)
-        : (box.w - pad) / size.w;
-    return Math.min(4, Math.max(0.25, fitted * zoom));
+    if (!size) return 1;
+    return pageScale(box, size, fit, zoom);
   };
 
   const visible = sizes.map((_, index) => index);

@@ -1,4 +1,5 @@
 import { packPrefixed, unpackPrefixed } from "./byte-prefix.ts";
+import { drainOpenedPdfs } from "./open-queue.ts";
 import { type FillReport, type FillResult, type FillStatus } from "./fill-report.ts";
 import { invokeMessage } from "./invoke-message.ts";
 import { MAX_PDF_BYTES, PDF_TOO_LARGE } from "./pdf-limit.ts";
@@ -54,30 +55,7 @@ export async function listenForOpenedPdfs(
     try {
       do {
         again = false;
-        for (;;) {
-          try {
-            const payload = await invoke<ArrayBuffer | null>("take_opened_pdf");
-            if (!payload) break;
-            const unpacked = unpackPrefixed(payload);
-            const meta = unpacked.meta;
-            const name =
-              meta && typeof meta === "object" && "name" in meta
-                ? String((meta as { name?: unknown }).name ?? "")
-                : "";
-            const path =
-              meta && typeof meta === "object" && "path" in meta
-                ? String((meta as { path?: unknown }).path ?? "")
-                : "";
-            if (!name || !path) {
-              onError(new Error("Quill couldn't read this PDF."));
-              break;
-            }
-            onOpen(name, invokeBytes(unpacked.bytes), path);
-          } catch (error) {
-            onError(error);
-            break;
-          }
-        }
+        await drainOpenedPdfs(() => invoke<ArrayBuffer | null>("take_opened_pdf"), onOpen, onError);
       } while (again);
     } finally {
       pulling = false;
