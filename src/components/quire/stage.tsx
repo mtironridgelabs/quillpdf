@@ -106,8 +106,11 @@ export function Stage({
   pageRef.current = page;
 
   useEffect(() => {
-    document.getElementById(`q-page-${pageRef.current}`)?.scrollIntoView({ block: scrollBlock });
-  }, [scrollRequest, mode, pdf, scrollBlock]);
+    if (sizes.length === 0) return;
+    const pageNumber = String(pageRef.current);
+    const sheet = scroller.current?.querySelector<HTMLElement>(`[data-page="${pageNumber}"]`);
+    sheet?.scrollIntoView({ block: scrollBlock });
+  }, [scrollRequest, mode, pdf, scrollBlock, sizes.length]);
 
   useEffect(() => {
     const root = scroller.current;
@@ -151,7 +154,6 @@ export function Stage({
             return (
               <article
                 key={index}
-                id={`q-page-${index + 1}`}
                 data-page={index + 1}
                 className="q-sheet"
                 style={{ width: size.w * scale, height: size.h * scale }}
@@ -179,7 +181,12 @@ export function Stage({
             );
           })}
           {ink ? (
-            <InkLayer active={ink.active} pen={ink.pen} strokes={ink.strokes} onCommit={ink.onCommit} />
+            <InkLayer
+              active={ink.active}
+              pen={ink.pen}
+              strokes={ink.strokes}
+              onCommit={ink.onCommit}
+            />
           ) : null}
         </div>
       )}
@@ -217,7 +224,12 @@ function VisibleSheet({
   );
 }
 
-function paintStrokes(ctx: CanvasRenderingContext2D, strokes: InkStroke[], width: number, height: number) {
+function paintStrokes(
+  ctx: CanvasRenderingContext2D,
+  strokes: InkStroke[],
+  width: number,
+  height: number,
+) {
   ctx.clearRect(0, 0, width, height);
   for (const stroke of strokes) {
     const first = stroke.points[0];
@@ -288,7 +300,11 @@ function InkLayer({
     return () => observer.disconnect();
   }, [strokes]);
 
-  const pointFrom = (event: { currentTarget: HTMLCanvasElement; clientX: number; clientY: number }) => {
+  const pointFrom = (event: {
+    currentTarget: HTMLCanvasElement;
+    clientX: number;
+    clientY: number;
+  }) => {
     const rect = event.currentTarget.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };

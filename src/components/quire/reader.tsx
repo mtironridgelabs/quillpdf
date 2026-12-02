@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
   ChevronLeft,
@@ -53,12 +53,28 @@ import {
 } from "@/lib/page-answers";
 import { hasPartialFill, partialFillClause, saveFollowThrough } from "@/lib/fill-report";
 import { invokeMessage } from "@/lib/invoke-message";
-import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile, rejectOversizedPdf } from "@/lib/pdf-limit";
+import {
+  MAX_PDF_BYTES,
+  PDF_TOO_LARGE,
+  readCappedPdfFile,
+  rejectOversizedPdf,
+} from "@/lib/pdf-limit";
 import { pushUndoSnapshot } from "@/lib/undo-stack";
 import { fieldsFromValues } from "@/lib/raster-fill";
 import { buildSavedCopy, type SavedCopy } from "@/lib/save-copy";
-import { isOwnerLocked, LOCKED_FIELDS, LOCKED_FIELDS_BROWSER, LOCKED_PAGES, LOCKED_PAGES_BROWSER, releasedCopyName, savedCopyMessage, TEXT_BOX, TEXT_BOX_LOCKED } from "@/lib/save-plan";
+import {
+  isOwnerLocked,
+  LOCKED_FIELDS,
+  LOCKED_FIELDS_BROWSER,
+  LOCKED_PAGES,
+  LOCKED_PAGES_BROWSER,
+  releasedCopyName,
+  savedCopyMessage,
+  TEXT_BOX,
+  TEXT_BOX_LOCKED,
+} from "@/lib/save-plan";
 import { openPdfDocument } from "@/lib/pdfjs-client";
+import type { EditorSnapshot } from "@/lib/tabs";
 import {
   checkAndInstallUpdate,
   desktopShell,
@@ -83,6 +99,30 @@ type PageSnapshot = {
   anchors: FieldAnchor[];
   destinations: PageDestinations;
   dirty: boolean;
+  rotation: number;
+};
+
+export type LeaveResult = "kept" | "discarded" | "saved" | "partial" | "busy";
+
+export type ReaderHandle = {
+  confirmLeave: (kind: "document" | "window" | "update") => Promise<LeaveResult>;
+  isDirty: () => boolean;
+  isBusy: () => boolean;
+};
+
+type ReaderProps = {
+  ref?: Ref<ReaderHandle>;
+  launch?: { name: string; bytes: Uint8Array; sourcePath: string | null };
+  active?: boolean;
+  hosted?: boolean;
+  onOpenFile?: (name: string, bytes: Uint8Array, sourcePath: string | null) => void;
+  onDirty?: (dirty: boolean) => void;
+  onIdentity?: (name: string, sourcePath: string | null) => void;
+  onEditor?: (editor: EditorSnapshot) => void;
+  onClosed?: () => void;
+  onChrome?: (visible: boolean) => void;
+  onDialog?: (open: boolean) => void;
+  onLoadFailed?: () => void;
 };
 type AnswerCarry = {
   values: Record<string, string>;
@@ -111,7 +151,12 @@ async function fieldAnchors(pdf: PDFDocumentProxy): Promise<FieldAnchor[]> {
         id: String(annot.id ?? ""),
         name: typeof annot.fieldName === "string" ? annot.fieldName : "",
         page,
-        rect: [rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0] as [number, number, number, number],
+        rect: [rect[0] ?? 0, rect[1] ?? 0, rect[2] ?? 0, rect[3] ?? 0] as [
+          number,
+          number,
+          number,
+          number,
+        ],
       });
     }
   }
@@ -123,10 +168,30 @@ const PENS = [
   { id: "green", label: "Green", color: "#2E8B45", width: 3.5, alpha: 1, highlighter: false },
   { id: "blue", label: "Blue", color: "#2B6CB0", width: 3.5, alpha: 1, highlighter: false },
   { id: "black", label: "Black", color: "#1B2330", width: 3.5, alpha: 1, highlighter: false },
-  { id: "highlight", label: "Yellow highlighter", color: "#F5D90A", width: 22, alpha: 0.45, highlighter: true },
+  {
+    id: "highlight",
+    label: "Yellow highlighter",
+    color: "#F5D90A",
+    width: 22,
+    alpha: 0.45,
+    highlighter: true,
+  },
 ] as const;
 
-export function Reader() {
+export function Reader({
+  ref,
+  launch,
+  active = true,
+  hosted = false,
+  onOpenFile,
+  onDirty,
+  onIdentity,
+  onEditor,
+  onClosed,
+  onChrome,
+  onDialog,
+  onLoadFailed,
+}: ReaderProps = {}) {
   const openRef = useRef<HTMLInputElement>(null);
   const bytesRef = useRef<Uint8Array | null>(null);
   const nameRef = useRef("document.pdf");
@@ -162,6 +227,19 @@ export function Reader() {
   const allowClose = useRef(false);
   const runUpdateRef = useRef<() => Promise<void>>(async () => {});
   const [canUndo, setCanUndo] = useState(false);
+  const [undoCount, setUndoCount] = useState(0);
+  const rotationRef = useRef(0);
+  const [rotation, setRotation] = useState(0);
+  const hostedRef = useRef(hosted);
+  const onOpenFileRef = useRef(onOpenFile);
+  const onIdentityRef = useRef(onIdentity);
+  const onClosedRef = useRef(onClosed);
+  const onLoadFailedRef = useRef(onLoadFailed);
+  hostedRef.current = hosted;
+  onOpenFileRef.current = onOpenFile;
+  onIdentityRef.current = onIdentity;
+  onClosedRef.current = onClosed;
+  onLoadFailedRef.current = onLoadFailed;
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<ViewMode>("fit-width");
   const [zoom, setZoom] = useState(1);
@@ -197,7 +275,14 @@ export function Reader() {
   fieldValuesRef.current = fieldValues;
   notesRef.current = notes;
   dialogRef.current =
-    answerDrop !== null || leaving || pending !== null || askDefaultApps || lockedPrompt || pageLock || insertOpen || licensesOpen;
+    answerDrop !== null ||
+    leaving ||
+    pending !== null ||
+    askDefaultApps ||
+    lockedPrompt ||
+    pageLock ||
+    insertOpen ||
+    licensesOpen;
   const numPages = doc?.pdf.numPages ?? 0;
 
   const goTo = useCallback((next: number) => {
@@ -205,71 +290,85 @@ export function Reader() {
     setScrollRequest((value) => value + 1);
   }, []);
 
-  const show = useCallback(async (name: string, bytes: Uint8Array, atPage: number, carry?: AnswerCarry) => {
-    dropEpoch.current += 1;
-    setAnswerDrop(null);
-    const generation = ++genRef.current;
-    const pdf = await openPdfDocument(bytes);
-    if (generation !== genRef.current) {
-      await pdf.destroy();
-      return false;
-    }
-    let fields = false;
-    let ownerLocked = false;
-    try {
-      const objects = await pdf.getFieldObjects();
-      fields = Boolean(objects && Object.keys(objects).length > 0);
-    } catch {
-      fields = false;
-    }
-    try {
-      ownerLocked = isOwnerLocked(await pdf.getPermissions());
-    } catch {
-      ownerLocked = false;
-    }
-    if (generation !== genRef.current) {
-      await pdf.destroy();
-      return false;
-    }
-    let carriedValues: Record<string, string> = {};
-    let carriedNotes: HeldNote[] = [];
-    if (carry?.remap) {
-      const after = await fieldAnchors(pdf);
+  const show = useCallback(
+    async (name: string, bytes: Uint8Array, atPage: number, carry?: AnswerCarry) => {
+      dropEpoch.current += 1;
+      setAnswerDrop(null);
+      const generation = ++genRef.current;
+      const pdf = await openPdfDocument(bytes);
       if (generation !== genRef.current) {
         await pdf.destroy();
         return false;
       }
-      carriedValues = remapAnswers(carry.remap.anchors, after, carry.values, carry.remap.destinations);
-      carriedNotes = carry.notes;
-    } else if (carry) {
-      carriedValues = carry.values;
-      carriedNotes = carry.notes;
-    }
-    const previous = pdfRef.current;
-    pdfRef.current = pdf;
-    bytesRef.current = bytes;
-    nameRef.current = name;
-    setDoc({ name, pdf });
-    lockedRef.current = ownerLocked;
-    setLocked(ownerLocked);
-    setFillable(fields);
-    setFieldValues(carriedValues);
-    setNotes(carriedNotes);
-    if (!carry) {
-      setFilling(false);
-      setPlacing(false);
-    }
-    const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
-    setPage(clamped);
-    setSelected([]);
-    setScrollRequest((value) => value + 1);
-    await previous?.destroy();
-    return true;
+      let fields = false;
+      let ownerLocked = false;
+      try {
+        const objects = await pdf.getFieldObjects();
+        fields = Boolean(objects && Object.keys(objects).length > 0);
+      } catch {
+        fields = false;
+      }
+      try {
+        ownerLocked = isOwnerLocked(await pdf.getPermissions());
+      } catch {
+        ownerLocked = false;
+      }
+      if (generation !== genRef.current) {
+        await pdf.destroy();
+        return false;
+      }
+      let carriedValues: Record<string, string> = {};
+      let carriedNotes: HeldNote[] = [];
+      if (carry?.remap) {
+        const after = await fieldAnchors(pdf);
+        if (generation !== genRef.current) {
+          await pdf.destroy();
+          return false;
+        }
+        carriedValues = remapAnswers(
+          carry.remap.anchors,
+          after,
+          carry.values,
+          carry.remap.destinations,
+        );
+        carriedNotes = carry.notes;
+      } else if (carry) {
+        carriedValues = carry.values;
+        carriedNotes = carry.notes;
+      }
+      const previous = pdfRef.current;
+      pdfRef.current = pdf;
+      bytesRef.current = bytes;
+      nameRef.current = name;
+      setDoc({ name, pdf });
+      lockedRef.current = ownerLocked;
+      setLocked(ownerLocked);
+      setFillable(fields);
+      setFieldValues(carriedValues);
+      setNotes(carriedNotes);
+      if (!carry) {
+        setFilling(false);
+        setPlacing(false);
+      }
+      const clamped = Math.min(Math.max(1, atPage), pdf.numPages);
+      setPage(clamped);
+      setSelected([]);
+      setScrollRequest((value) => value + 1);
+      await previous?.destroy();
+      return true;
+    },
+    [],
+  );
+
+  const syncUndo = useCallback(() => {
+    const count = past.current.length;
+    setUndoCount(count);
+    setCanUndo(count > 0);
   }, []);
 
   const rememberOpen = useCallback((path: string | null) => {
     const generation = ++openGeneration.current;
-    return noteOpenPdf(path, generation);
+    return noteOpenPdf(path ? [path] : [], generation);
   }, []);
 
   const loadBytes = useCallback(
@@ -282,25 +381,44 @@ export function Reader() {
       setBusy(true);
       try {
         past.current = [];
-        setCanUndo(false);
+        syncUndo();
+        rotationRef.current = 0;
+        setRotation(0);
         setDirty(false);
         setPresenting(false);
         const shown = await show(name, bytes, 1);
         if (shown && session === sessionRef.current) {
-          try {
-            await rememberOpen(sourcePath);
-          } catch (error) {
-            toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+          if (hostedRef.current) {
+            onIdentityRef.current?.(name, sourcePath);
+          } else {
+            try {
+              await rememberOpen(sourcePath);
+            } catch (error) {
+              toast.error(
+                shownError(
+                  error,
+                  "Quill couldn't protect the original PDF from being overwritten.",
+                ),
+              );
+            }
           }
         }
       } catch (error) {
+        if (session !== sessionRef.current) return;
         toast.error(error instanceof Error ? error.message : "Quill couldn't open that PDF.");
+        if (hostedRef.current) {
+          const previous = pdfRef.current;
+          pdfRef.current = null;
+          bytesRef.current = null;
+          void previous?.destroy();
+          onLoadFailedRef.current?.();
+        }
       } finally {
         busyRef.current = false;
         setBusy(false);
       }
     },
-    [rememberOpen, show],
+    [rememberOpen, show, syncUndo],
   );
 
   const requestOpen = useCallback(
@@ -322,6 +440,10 @@ export function Reader() {
       }
       try {
         const bytes = await readCappedPdfFile(file);
+        if (onOpenFileRef.current) {
+          onOpenFileRef.current(file.name, bytes, null);
+          return;
+        }
         requestOpen(file.name, bytes, null);
       } catch (error) {
         toast.error(invokeMessage(error, "Quill couldn't open that PDF."));
@@ -331,7 +453,12 @@ export function Reader() {
   );
 
   const edit = useCallback(
-    async (run: (bytes: Uint8Array) => Promise<Uint8Array>, atPage: number | undefined, change: PageChange) => {
+    async (
+      run: (bytes: Uint8Array) => Promise<Uint8Array>,
+      atPage: number | undefined,
+      change: PageChange,
+      rotationDelta = 0,
+    ) => {
       const bytes = bytesRef.current;
       const pdf = pdfRef.current;
       if (!bytes || !pdf || busyRef.current) return false;
@@ -352,7 +479,15 @@ export function Reader() {
         const next = await run(bytes);
         if (session !== sessionRef.current) return false;
         rejectOversizedPdf(next.byteLength);
-        const snapshot = { bytes, values, notes, anchors, destinations, dirty: dirtyBefore };
+        const snapshot = {
+          bytes,
+          values,
+          notes,
+          anchors,
+          destinations,
+          dirty: dirtyBefore,
+          rotation: rotationRef.current,
+        };
         const shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
           values,
           notes: remapNotes(notes, destinations),
@@ -360,7 +495,11 @@ export function Reader() {
         });
         if (session !== sessionRef.current || !shown) return false;
         past.current = pushUndoSnapshot(past.current, snapshot);
-        setCanUndo(past.current.length > 0);
+        if (rotationDelta !== 0) {
+          rotationRef.current += rotationDelta;
+          setRotation(rotationRef.current);
+        }
+        syncUndo();
         setDirty(true);
         return true;
       } catch (error) {
@@ -372,7 +511,7 @@ export function Reader() {
         setBusy(false);
       }
     },
-    [show],
+    [show, syncUndo],
   );
 
   const chosen = useCallback(() => {
@@ -414,7 +553,7 @@ export function Reader() {
     if (busyRef.current) return;
     const session = sessionRef.current;
     const entry = past.current.pop();
-    setCanUndo(past.current.length > 0);
+    syncUndo();
     if (!entry) return;
     setAnswerDrop(null);
     const pdf = pdfRef.current;
@@ -437,17 +576,28 @@ export function Reader() {
       if (session !== sessionRef.current) return;
       const shown = await show(nameRef.current, entry.bytes, pageRef.current, { values, notes });
       if (session !== sessionRef.current || !shown) return;
-      setDirty(dirtyAfterPageUndo(values, entry.values, notes, entry.notes, entry.dirty, past.current.length > 0));
+      rotationRef.current = entry.rotation;
+      setRotation(entry.rotation);
+      setDirty(
+        dirtyAfterPageUndo(
+          values,
+          entry.values,
+          notes,
+          entry.notes,
+          entry.dirty,
+          past.current.length > 0,
+        ),
+      );
     } catch (error) {
       if (session !== sessionRef.current) return;
       past.current.push(entry);
-      setCanUndo(true);
+      syncUndo();
       toast.error(error instanceof Error ? error.message : "Couldn't undo that.");
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
-  }, [show]);
+  }, [show, syncUndo]);
 
   const finishLockedChoice = useCallback((choice: LockedChoice) => {
     const resolve = lockedChoice.current;
@@ -488,9 +638,10 @@ export function Reader() {
       setAnswerDrop(null);
       if (follow.markClean) {
         past.current = [];
-        setCanUndo(false);
+        syncUndo();
       }
-      if (follow.reload && saved.bytes !== bytes) await show(nameRef.current, saved.bytes, pageRef.current);
+      if (follow.reload && saved.bytes !== bytes)
+        await show(nameRef.current, saved.bytes, pageRef.current);
       if (follow.markClean) setDirty(false);
       announceSave(saved);
       return follow.allowClose ? "saved" : "partial";
@@ -501,7 +652,7 @@ export function Reader() {
       busyRef.current = false;
       setBusy(false);
     }
-  }, [show]);
+  }, [show, syncUndo]);
 
   const printCurrent = useCallback(async () => {
     const bytes = bytesRef.current;
@@ -567,7 +718,10 @@ export function Reader() {
     try {
       const out = await extractPages(bytes, indices);
       const label = pageListLabel(indices.map((index) => index + 1));
-      const saved = await deliverBytes(out, `${nameRef.current.replace(/\.pdf$/i, "")} (pages ${label}).pdf`);
+      const saved = await deliverBytes(
+        out,
+        `${nameRef.current.replace(/\.pdf$/i, "")} (pages ${label}).pdf`,
+      );
       if (!saved) return;
       toast.success(
         desktopShell
@@ -603,16 +757,25 @@ export function Reader() {
         const follow = saveFollowThrough({ notice: "locked-fields", report: released.report });
         if (follow.markClean) {
           past.current = [];
-          setCanUndo(false);
+          syncUndo();
         }
         setPageLock(false);
         if (follow.reload) {
           const shown = await show(savedName, released.bytes, pageRef.current);
           if (shown) {
-            try {
-              await rememberOpen(path);
-            } catch (error) {
-              toast.error(shownError(error, "Quill couldn't protect the original PDF from being overwritten."));
+            if (hostedRef.current) {
+              onIdentityRef.current?.(savedName, path);
+            } else {
+              try {
+                await rememberOpen(path);
+              } catch (error) {
+                toast.error(
+                  shownError(
+                    error,
+                    "Quill couldn't protect the original PDF from being overwritten.",
+                  ),
+                );
+              }
             }
           }
           if (lockedRef.current) {
@@ -634,7 +797,7 @@ export function Reader() {
         setBusy(false);
       }
     },
-    [rememberOpen, show],
+    [rememberOpen, show, syncUndo],
   );
 
   const onZoom = useCallback((factor: number) => {
@@ -678,11 +841,25 @@ export function Reader() {
 
   const placeNote = useCallback((pageNumber: number, x: number, y: number) => {
     const id = crypto.randomUUID();
-    setNotes((current) => [...current, { id, page: pageNumber, x, y, text: "", size: NOTE_SIZE, width: NOTE_WIDTH, height: NOTE_HEIGHT }]);
+    setNotes((current) => [
+      ...current,
+      {
+        id,
+        page: pageNumber,
+        x,
+        y,
+        text: "",
+        size: NOTE_SIZE,
+        width: NOTE_WIDTH,
+        height: NOTE_HEIGHT,
+      },
+    ]);
     setFocusNote(id);
     setPlacing(false);
     setDirty(true);
   }, []);
+
+  const leaveWait = useRef<((result: LeaveResult) => void) | null>(null);
 
   const closeDoc = useCallback(() => {
     releasePrint();
@@ -694,6 +871,8 @@ export function Reader() {
     pdfRef.current = null;
     bytesRef.current = null;
     past.current = [];
+    rotationRef.current = 0;
+    setRotation(0);
     setDoc(null);
     lockedRef.current = false;
     setLocked(false);
@@ -704,6 +883,7 @@ export function Reader() {
     setNotes([]);
     setSelected([]);
     setDirty(false);
+    setUndoCount(0);
     setCanUndo(false);
     setPresenting(false);
     setPage(1);
@@ -712,69 +892,98 @@ export function Reader() {
     setLeaving(false);
     setPageLock(false);
     void previous?.destroy();
-    if (!busyRef.current) void rememberOpen(null);
+    if (hostedRef.current) onClosedRef.current?.();
+    else if (!busyRef.current) void rememberOpen(null);
   }, [rememberOpen]);
 
-  const requestClose = useCallback(() => {
-    if (!doc || busyRef.current) return;
-    if (dirty) {
-      leaveIntent.current = "document";
-      setLeaveKind("document");
+  const settleLeave = useCallback((result: LeaveResult) => {
+    const resolve = leaveWait.current;
+    leaveWait.current = null;
+    leavingRef.current = false;
+    setLeaving(false);
+    resolve?.(result);
+  }, []);
+
+  const confirmLeave = useCallback(
+    (kind: "document" | "window" | "update") => {
+      if (busyRef.current || leavingRef.current) return Promise.resolve<LeaveResult>("busy");
+      if (!doc) return Promise.resolve<LeaveResult>("discarded");
+      if (!dirtyRef.current) {
+        if (kind === "document") closeDoc();
+        return Promise.resolve<LeaveResult>("discarded");
+      }
+      leaveIntent.current = kind;
+      setLeaveKind(kind);
       leavingRef.current = true;
       setLeaving(true);
-      return;
-    }
-    closeDoc();
-  }, [closeDoc, dirty, doc]);
+      return new Promise<LeaveResult>((resolve) => {
+        leaveWait.current = resolve;
+      });
+    },
+    [closeDoc, doc],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      confirmLeave,
+      isDirty: () => dirtyRef.current,
+      isBusy: () => busyRef.current,
+    }),
+    [confirmLeave],
+  );
+
+  const requestClose = useCallback(() => {
+    void confirmLeave("document");
+  }, [confirmLeave]);
 
   const finishLeave = useCallback(
     (action: "keep" | "discard" | "save") => {
       if (busyRef.current) {
-        if (action === "keep") {
-          leavingRef.current = false;
-          setLeaving(false);
-        }
+        if (action === "keep") settleLeave("kept");
         return;
       }
       const intent = leaveIntent.current;
       if (action === "keep") {
-        leavingRef.current = false;
-        setLeaving(false);
+        settleLeave("kept");
         return;
       }
-      const done = () => {
-        leavingRef.current = false;
-        setLeaving(false);
-        if (intent === "window") {
+      const done = (result: LeaveResult) => {
+        if (!hostedRef.current && intent === "window") {
+          settleLeave(result);
           allowClose.current = true;
           void destroyWindow();
           return;
         }
-        if (intent === "update") {
+        if (!hostedRef.current && intent === "update") {
+          settleLeave(result);
           allowClose.current = true;
           void runUpdateRef.current().finally(() => {
             allowClose.current = false;
           });
           return;
         }
-        closeDoc();
+        if (intent === "document") {
+          settleLeave(result);
+          closeDoc();
+          return;
+        }
+        settleLeave(result);
       };
       if (action === "discard") {
         sessionRef.current += 1;
         dropEpoch.current += 1;
         setAnswerDrop(null);
-        done();
+        done("discarded");
         return;
       }
       void saveCopy().then((saved) => {
-        if (saved === "saved") done();
-        else if (saved === "partial") {
-          leavingRef.current = false;
-          setLeaving(false);
-        }
+        if (saved === "saved") done("saved");
+        else if (saved === "partial") settleLeave("partial");
+        else settleLeave("kept");
       });
     },
-    [closeDoc, saveCopy],
+    [closeDoc, saveCopy, settleLeave],
   );
 
   const pen = PENS.find((item) => item.id === penId) ?? PENS[3];
@@ -794,14 +1003,75 @@ export function Reader() {
   }, [page]);
 
   useEffect(() => {
+    if (hosted && !active) return;
     document.title = doc ? `${dirty ? "• " : ""}${doc.name} — Quill` : "Quill";
-  }, [doc, dirty]);
+  }, [doc, dirty, hosted, active]);
+
+  useEffect(() => {
+    onDirty?.(dirty);
+  }, [onDirty, dirty]);
+
+  useEffect(() => {
+    if (!onEditor) return;
+    const formEdits: Record<string, string> = {};
+    for (const [key, value] of Object.entries(fieldValues)) formEdits[key] = value;
+    for (const note of notes) {
+      if (note.text) formEdits[`note:${note.id}`] = note.text;
+    }
+    onEditor({ page, mode, zoom, undo: undoCount, formEdits, rotation });
+  }, [onEditor, page, mode, zoom, undoCount, fieldValues, notes, rotation]);
+
+  useEffect(() => {
+    if (hosted && !active) return;
+    onChrome?.(!presenting && !filling);
+  }, [hosted, active, presenting, filling, onChrome]);
+
+  useEffect(() => {
+    if (hosted && !active) return;
+    onDialog?.(dialogRef.current);
+  }, [
+    hosted,
+    active,
+    onDialog,
+    leaving,
+    pending,
+    answerDrop,
+    askDefaultApps,
+    lockedPrompt,
+    pageLock,
+    insertOpen,
+    licensesOpen,
+  ]);
+
+  const launchStarted = useRef(false);
+  useEffect(() => {
+    if (!launch || launchStarted.current) return;
+    launchStarted.current = true;
+    void loadBytes(launch.name, launch.bytes, launch.sourcePath);
+  }, [launch, loadBytes]);
+
+  useEffect(() => {
+    if (!hosted || !active) return;
+    setScrollRequest((value) => value + 1);
+  }, [hosted, active]);
+
+  const finishLeaveRef = useRef(finishLeave);
+  finishLeaveRef.current = finishLeave;
+  useEffect(() => {
+    if (active || !hosted) return;
+    setInsertOpen(false);
+    setPending(null);
+    setAnswerDrop(null);
+    setPageLock(false);
+    setLicensesOpen(false);
+    if (leavingRef.current) finishLeaveRef.current("keep");
+  }, [active, hosted]);
 
   const requestOpenRef = useRef(requestOpen);
   requestOpenRef.current = requestOpen;
 
   useEffect(() => {
-    if (!desktopShell) return;
+    if (!desktopShell || hosted) return;
     let stop = () => {};
     let cancelled = false;
     void listenForOpenedPdfs(
@@ -827,10 +1097,10 @@ export function Reader() {
       cancelled = true;
       stop();
     };
-  }, []);
+  }, [hosted]);
 
   useEffect(() => {
-    if (!desktopShell) return;
+    if (!desktopShell || hosted) return;
     let stop = () => {};
     let cancelled = false;
     void import("@tauri-apps/api/window")
@@ -861,11 +1131,12 @@ export function Reader() {
       cancelled = true;
       stop();
     };
-  }, []);
+  }, [hosted]);
 
   useEffect(() => {
+    if (hosted) return;
     if (shouldPromptForDefaultApps()) setAskDefaultApps(true);
-  }, []);
+  }, [hosted]);
 
   const runUpdate = useCallback(async () => {
     if (updating) return;
@@ -898,11 +1169,14 @@ export function Reader() {
     setAskDefaultApps(false);
     if (!openSettings) return;
     void openDefaultApps().catch((error) => {
-      toast.error(error instanceof Error ? error.message : "Couldn't open Windows default app settings.");
+      toast.error(
+        error instanceof Error ? error.message : "Couldn't open Windows default app settings.",
+      );
     });
   }, []);
 
   useEffect(() => {
+    if (hosted) return;
     const onBefore = (event: BeforeUnloadEvent) => {
       if (!dirty) return;
       event.preventDefault();
@@ -910,9 +1184,10 @@ export function Reader() {
     };
     window.addEventListener("beforeunload", onBefore);
     return () => window.removeEventListener("beforeunload", onBefore);
-  }, [dirty]);
+  }, [dirty, hosted]);
 
   useEffect(() => {
+    if (hosted && !active) return;
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const typing = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
@@ -970,13 +1245,13 @@ export function Reader() {
       if (event.key === "f") {
         setMode("fit-page");
         setZoom(1);
-      } else if (event.key === "w") {
+      } else if (event.key === "w" && !meta) {
         setMode("fit-width");
         setZoom(1);
       } else if (event.key === "r" && event.shiftKey) {
-        void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, { kind: "rotate" });
+        void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, { kind: "rotate" }, -90);
       } else if (event.key === "r") {
-        void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, { kind: "rotate" });
+        void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, { kind: "rotate" }, 90);
       } else if (event.key === "ArrowRight" || event.key === "PageDown") {
         if (mode === "fit-page") goTo(Math.min(numPages, pageRef.current + 1));
       } else if (event.key === "ArrowLeft" || event.key === "PageUp") {
@@ -985,10 +1260,29 @@ export function Reader() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [chosen, doc, edit, goTo, leaveFill, leavePresent, mode, numPages, printCurrent, saveCopy, undo]);
+  }, [
+    active,
+    chosen,
+    doc,
+    edit,
+    goTo,
+    hosted,
+    leaveFill,
+    leavePresent,
+    mode,
+    numPages,
+    printCurrent,
+    saveCopy,
+    undo,
+  ]);
 
+  const showDialogs = !hosted || active;
   const confirmCopy = answerDrop
-    ? removeConfirmCopy(answerDrop.indices.length, pageListLabel(answerDrop.pages), answerDrop.pages.length)
+    ? removeConfirmCopy(
+        answerDrop.indices.length,
+        pageListLabel(answerDrop.pages),
+        answerDrop.pages.length,
+      )
     : null;
 
   return (
@@ -1004,6 +1298,7 @@ export function Reader() {
       onDragLeave={() => setDragging(false)}
       onDrop={(event) => {
         event.preventDefault();
+        event.stopPropagation();
         setDragging(false);
         const file = event.dataTransfer.files[0];
         if (file) void readFile(file);
@@ -1024,7 +1319,19 @@ export function Reader() {
               <Type size={22} strokeWidth={1.5} />
             </button>
           </div>
-          <button type="button" className="q-fill-save" disabled={busy} title={locked ? (desktopShell ? LOCKED_FIELDS : LOCKED_FIELDS_BROWSER) : "Save a copy. The fields stay editable."} onClick={() => void saveCopy()}>
+          <button
+            type="button"
+            className="q-fill-save"
+            disabled={busy}
+            title={
+              locked
+                ? desktopShell
+                  ? LOCKED_FIELDS
+                  : LOCKED_FIELDS_BROWSER
+                : "Save a copy. The fields stay editable."
+            }
+            onClick={() => void saveCopy()}
+          >
             Save a copy
           </button>
           <button type="button" className="q-exit" aria-label="Leave forms" onClick={leaveFill}>
@@ -1062,27 +1369,45 @@ export function Reader() {
                   <MarkerIcon color={item.color} highlighter={item.highlighter} />
                 </button>
               ))}
-              <button type="button" className="q-float" aria-label="Erase all markups" onClick={() => setStrokes([])}>
+              <button
+                type="button"
+                className="q-float"
+                aria-label="Erase all markups"
+                onClick={() => setStrokes([])}
+              >
                 <EraserIcon />
               </button>
             </div>
           </div>
-          <button type="button" className="q-exit" aria-label="Leave presentation" onClick={leavePresent}>
+          <button
+            type="button"
+            className="q-exit"
+            aria-label="Leave presentation"
+            onClick={leavePresent}
+          >
             <X size={22} strokeWidth={1.5} />
           </button>
         </>
-      ) : (
+      ) : hosted && !doc ? null : (
         <header className="q-bar">
-          <div className="q-brand">
-            {doc ? (
-              <button type="button" className="q-brand-hit" onClick={requestClose} aria-label="Close this PDF" disabled={busy}>
-                <img className="q-logo" src={appUrl("/quill-logo.png")} alt="" />
-              </button>
-            ) : (
-              <img className="q-logo" src={appUrl("/quill-logo.png")} alt="Quill" />
-            )}
-          </div>
-          {doc ? (
+          {hosted ? null : (
+            <div className="q-brand">
+              {doc ? (
+                <button
+                  type="button"
+                  className="q-brand-hit"
+                  onClick={requestClose}
+                  aria-label="Close this PDF"
+                  disabled={busy}
+                >
+                  <img className="q-logo" src={appUrl("/quill-logo.png")} alt="" />
+                </button>
+              ) : (
+                <img className="q-logo" src={appUrl("/quill-logo.png")} alt="Quill" />
+              )}
+            </div>
+          )}
+          {doc && !hosted ? (
             <div className="q-file">
               <strong title={doc.name}>{doc.name}</strong>
               {dirty ? <span className="q-muted">Unsaved</span> : null}
@@ -1094,7 +1419,12 @@ export function Reader() {
               Open
             </button>
             {desktopShell && !doc ? (
-              <button type="button" className="q-btn" disabled={updating} onClick={() => void onUpdate()}>
+              <button
+                type="button"
+                className="q-btn"
+                disabled={updating}
+                onClick={() => void onUpdate()}
+              >
                 {updating ? "Checking…" : "Update"}
               </button>
             ) : null}
@@ -1110,7 +1440,13 @@ export function Reader() {
                     type="button"
                     className="q-btn"
                     disabled={busy}
-                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Insert pages from another PDF. Fillable fields come with the pages."}
+                    title={
+                      locked
+                        ? desktopShell
+                          ? LOCKED_PAGES
+                          : LOCKED_PAGES_BROWSER
+                        : "Insert pages from another PDF. Fillable fields come with the pages."
+                    }
                     onClick={() => {
                       if (locked) {
                         setPageLock(true);
@@ -1122,7 +1458,19 @@ export function Reader() {
                   >
                     Insert
                   </button>
-                  <button type="button" className="q-btn" disabled={busy} title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Extract selected pages. Fillable fields come with the pages."} onClick={() => void extract()}>
+                  <button
+                    type="button"
+                    className="q-btn"
+                    disabled={busy}
+                    title={
+                      locked
+                        ? desktopShell
+                          ? LOCKED_PAGES
+                          : LOCKED_PAGES_BROWSER
+                        : "Extract selected pages. Fillable fields come with the pages."
+                    }
+                    onClick={() => void extract()}
+                  >
                     <FileOutput {...icon} />
                     Extract
                   </button>
@@ -1130,7 +1478,13 @@ export function Reader() {
                     type="button"
                     className="q-btn icon"
                     disabled={busy || numPages < 2}
-                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Remove selected pages"}
+                    title={
+                      locked
+                        ? desktopShell
+                          ? LOCKED_PAGES
+                          : LOCKED_PAGES_BROWSER
+                        : "Remove selected pages"
+                    }
                     aria-label="Remove selected pages"
                     onClick={() => void requestRemove()}
                   >
@@ -1142,9 +1496,18 @@ export function Reader() {
                     type="button"
                     className="q-btn icon"
                     disabled={busy}
-                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate left"}
+                    title={
+                      locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate left"
+                    }
                     aria-label="Rotate left"
-                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), -90), undefined, { kind: "rotate" })}
+                    onClick={() =>
+                      void edit(
+                        (bytes) => rotatePages(bytes, chosen(), -90),
+                        undefined,
+                        { kind: "rotate" },
+                        -90,
+                      )
+                    }
                   >
                     <RotateCcw {...icon} />
                   </button>
@@ -1152,9 +1515,18 @@ export function Reader() {
                     type="button"
                     className="q-btn icon"
                     disabled={busy}
-                    title={locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate right"}
+                    title={
+                      locked ? (desktopShell ? LOCKED_PAGES : LOCKED_PAGES_BROWSER) : "Rotate right"
+                    }
                     aria-label="Rotate right"
-                    onClick={() => void edit((bytes) => rotatePages(bytes, chosen(), 90), undefined, { kind: "rotate" })}
+                    onClick={() =>
+                      void edit(
+                        (bytes) => rotatePages(bytes, chosen(), 90),
+                        undefined,
+                        { kind: "rotate" },
+                        90,
+                      )
+                    }
                   >
                     <RotateCw {...icon} />
                   </button>
@@ -1195,10 +1567,20 @@ export function Reader() {
                   >
                     Fit width
                   </button>
-                  <button type="button" className="q-btn icon" aria-label="Zoom out" onClick={() => onZoom(1 / 1.1)}>
+                  <button
+                    type="button"
+                    className="q-btn icon"
+                    aria-label="Zoom out"
+                    onClick={() => onZoom(1 / 1.1)}
+                  >
                     <Minus {...icon} />
                   </button>
-                  <button type="button" className="q-btn icon" aria-label="Zoom in" onClick={() => onZoom(1.1)}>
+                  <button
+                    type="button"
+                    className="q-btn icon"
+                    aria-label="Zoom in"
+                    onClick={() => onZoom(1.1)}
+                  >
                     <Plus {...icon} />
                   </button>
                 </span>
@@ -1240,17 +1622,46 @@ export function Reader() {
                       <ChevronRight {...icon} />
                     </button>
                   </span>
-                  <button type="button" className="q-btn" title={locked ? (desktopShell ? LOCKED_FIELDS : LOCKED_FIELDS_BROWSER) : "Fill the fields. Save a copy keeps them editable."} onClick={enterFill}>
+                  <button
+                    type="button"
+                    className="q-btn"
+                    title={
+                      locked
+                        ? desktopShell
+                          ? LOCKED_FIELDS
+                          : LOCKED_FIELDS_BROWSER
+                        : "Fill the fields. Save a copy keeps them editable."
+                    }
+                    onClick={enterFill}
+                  >
                     Forms
                   </button>
                   <button type="button" className="q-btn" onClick={enterPresent}>
                     Present
                   </button>
-                  <button type="button" className="q-btn" disabled={busy} title="Print (Ctrl+P)" onClick={printCurrent}>
+                  <button
+                    type="button"
+                    className="q-btn"
+                    disabled={busy}
+                    title="Print (Ctrl+P)"
+                    onClick={printCurrent}
+                  >
                     <Printer {...icon} />
                     Print
                   </button>
-                  <button type="button" className="q-btn primary" disabled={busy} title={locked ? (desktopShell ? LOCKED_FIELDS : LOCKED_FIELDS_BROWSER) : "Save a copy. The fields stay editable."} onClick={saveCopy}>
+                  <button
+                    type="button"
+                    className="q-btn primary"
+                    disabled={busy}
+                    title={
+                      locked
+                        ? desktopShell
+                          ? LOCKED_FIELDS
+                          : LOCKED_FIELDS_BROWSER
+                        : "Save a copy. The fields stay editable."
+                    }
+                    onClick={saveCopy}
+                  >
                     <Download {...icon} />
                     Save a copy
                   </button>
@@ -1266,7 +1677,8 @@ export function Reader() {
             </p>
           ) : fillable ? (
             <p className="q-form-note">
-              This PDF has fillable fields. Use Forms to type on the page. Save a copy keeps the fields editable.
+              This PDF has fillable fields. Use Forms to type on the page. Save a copy keeps the
+              fields editable.
             </p>
           ) : null}
         </header>
@@ -1318,7 +1730,12 @@ export function Reader() {
             scrollBlock={presenting ? "start" : "nearest"}
             ink={
               presenting
-                ? { active: inking, pen: { color: pen.color, width: pen.width, alpha: pen.alpha }, strokes, onCommit: addStroke }
+                ? {
+                    active: inking,
+                    pen: { color: pen.color, width: pen.width, alpha: pen.alpha },
+                    strokes,
+                    onCommit: addStroke,
+                  }
                 : null
             }
             fill={
@@ -1335,15 +1752,21 @@ export function Reader() {
                     },
                     onPlace: placeNote,
                     onNoteText: (id, text) => {
-                      setNotes((current) => current.map((note) => (note.id === id ? { ...note, text } : note)));
+                      setNotes((current) =>
+                        current.map((note) => (note.id === id ? { ...note, text } : note)),
+                      );
                       setDirty(true);
                     },
                     onNoteMove: (id, x, y) => {
-                      setNotes((current) => current.map((note) => (note.id === id ? { ...note, x, y } : note)));
+                      setNotes((current) =>
+                        current.map((note) => (note.id === id ? { ...note, x, y } : note)),
+                      );
                       setDirty(true);
                     },
                     onNoteResize: (id, width, height) => {
-                      setNotes((current) => current.map((note) => (note.id === id ? { ...note, width, height } : note)));
+                      setNotes((current) =>
+                        current.map((note) => (note.id === id ? { ...note, width, height } : note)),
+                      );
                       setDirty(true);
                     },
                     onNoteRemove: (id) => {
@@ -1357,11 +1780,19 @@ export function Reader() {
             onZoom={onZoom}
           />
         </div>
+      ) : hosted ? (
+        <main className="q-welcome">
+          <p className="q-status">Opening…</p>
+        </main>
       ) : (
         <main className="q-welcome">
           <div className="q-welcome-row">
             <img className="q-logo q-logo-hero" src={appUrl("/quill-logo.png")} alt="" />
-            <button type="button" className="q-btn primary" onClick={() => openRef.current?.click()}>
+            <button
+              type="button"
+              className="q-btn primary"
+              onClick={() => openRef.current?.click()}
+            >
               <FolderOpen {...icon} />
               Open a PDF
             </button>
@@ -1382,19 +1813,25 @@ export function Reader() {
       />
 
       <InsertDialog
-        open={insertOpen}
+        open={insertOpen && showDialogs}
         numPages={numPages}
         defaultBefore={insertBefore}
         busy={busy}
         onClose={() => setInsertOpen(false)}
         onInsert={(bytes, indices, beforeIndex) => {
-          void edit((current) => insertPages(current, bytes, indices, beforeIndex), beforeIndex + 1, {
-            kind: "insert",
-            beforeIndex,
-            count: indices.length,
-          }).then((ok) => {
+          void edit(
+            (current) => insertPages(current, bytes, indices, beforeIndex),
+            beforeIndex + 1,
+            {
+              kind: "insert",
+              beforeIndex,
+              count: indices.length,
+            },
+          ).then((ok) => {
             if (ok) {
-              toast.success(`Inserted ${indices.length} ${indices.length === 1 ? "page" : "pages"}.`);
+              toast.success(
+                `Inserted ${indices.length} ${indices.length === 1 ? "page" : "pages"}.`,
+              );
               setInsertOpen(false);
             }
           });
@@ -1402,11 +1839,10 @@ export function Reader() {
       />
 
       <Dialog.Root
-        open={leaving}
+        open={leaving && showDialogs}
         onOpenChange={(next) => {
-          if (next) return;
-          leavingRef.current = false;
-          setLeaving(false);
+          if (next || !leavingRef.current) return;
+          finishLeave("keep");
         }}
       >
         <Dialog.Portal>
@@ -1415,7 +1851,9 @@ export function Reader() {
             <Dialog.Title asChild>
               <h2>Save a copy first?</h2>
             </Dialog.Title>
-            <Dialog.Description>This PDF has changes that are not in a saved copy.</Dialog.Description>
+            <Dialog.Description>
+              This PDF has changes that are not in a saved copy.
+            </Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => finishLeave("keep")}>
                 Keep editing
@@ -1430,14 +1868,19 @@ export function Reader() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <Dialog.Root open={pending !== null} onOpenChange={(next) => !next && setPending(null)}>
+      <Dialog.Root
+        open={pending !== null && showDialogs}
+        onOpenChange={(next) => !next && setPending(null)}
+      >
         <Dialog.Portal>
           <Dialog.Overlay className="q-overlay" />
           <Dialog.Content className="q-dialog">
             <Dialog.Title asChild>
               <h2>Discard unsaved changes?</h2>
             </Dialog.Title>
-            <Dialog.Description>The PDF you have open has edits that are not in a saved copy.</Dialog.Description>
+            <Dialog.Description>
+              The PDF you have open has edits that are not in a saved copy.
+            </Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => setPending(null)}>
                 Keep editing
@@ -1458,7 +1901,10 @@ export function Reader() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <Dialog.Root open={askDefaultApps} onOpenChange={(next) => !next && finishDefaultApps(false)}>
+      <Dialog.Root
+        open={askDefaultApps && showDialogs}
+        onOpenChange={(next) => !next && finishDefaultApps(false)}
+      >
         <Dialog.Portal>
           <Dialog.Overlay className="q-overlay" />
           <Dialog.Content className="q-dialog">
@@ -1466,21 +1912,28 @@ export function Reader() {
               <h2>Choose how PDFs open</h2>
             </Dialog.Title>
             <Dialog.Description>
-              Quill is in the Open with list. It does not change your default PDF app. If you want PDFs to
-              open in Quill, choose it in Windows default apps.
+              Quill is in the Open with list. It does not change your default PDF app. If you want
+              PDFs to open in Quill, choose it in Windows default apps.
             </Dialog.Description>
             <div className="q-dialog-actions">
               <button type="button" className="q-btn" onClick={() => finishDefaultApps(false)}>
                 Not now
               </button>
-              <button type="button" className="q-btn primary" onClick={() => finishDefaultApps(true)}>
+              <button
+                type="button"
+                className="q-btn primary"
+                onClick={() => finishDefaultApps(true)}
+              >
                 Open default app settings
               </button>
             </div>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <Dialog.Root open={answerDrop !== null} onOpenChange={(next) => !next && setAnswerDrop(null)}>
+      <Dialog.Root
+        open={answerDrop !== null && showDialogs}
+        onOpenChange={(next) => !next && setAnswerDrop(null)}
+      >
         <Dialog.Portal>
           <Dialog.Overlay className="q-overlay" />
           <Dialog.Content className="q-dialog">
@@ -1500,8 +1953,16 @@ export function Reader() {
                   const drop = answerDrop;
                   setAnswerDrop(null);
                   const pdf = pdfRef.current;
-                  if (!drop || !pdf || !confirmStillApplies(drop.epoch, dropEpoch.current, drop.indices, pdf.numPages)) return;
-                  void edit((bytes) => removePages(bytes, drop.indices), drop.atPage, { kind: "remove", indices: drop.indices });
+                  if (
+                    !drop ||
+                    !pdf ||
+                    !confirmStillApplies(drop.epoch, dropEpoch.current, drop.indices, pdf.numPages)
+                  )
+                    return;
+                  void edit((bytes) => removePages(bytes, drop.indices), drop.atPage, {
+                    kind: "remove",
+                    indices: drop.indices,
+                  });
                 }}
               >
                 {confirmCopy ? confirmCopy.remove : "Remove the page"}
@@ -1510,9 +1971,13 @@ export function Reader() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <LockedSaveDialog open={lockedPrompt} canKeepFields={desktopShell} onChoose={finishLockedChoice} />
+      <LockedSaveDialog
+        open={lockedPrompt && showDialogs}
+        canKeepFields={desktopShell}
+        onChoose={finishLockedChoice}
+      />
       <LockedPagesDialog
-        open={pageLock}
+        open={pageLock && showDialogs}
         canRelease={desktopShell}
         hasNotes={notes.some((note) => note.text.trim().length > 0)}
         busy={busy}
@@ -1524,8 +1989,8 @@ export function Reader() {
           void releaseLocked(choice === "flatten");
         }}
       />
-      <LicensesDialog open={licensesOpen} onClose={() => setLicensesOpen(false)} />
-      <Toaster position="bottom-center" toastOptions={{ className: "q-toast" }} />
+      <LicensesDialog open={licensesOpen && showDialogs} onClose={() => setLicensesOpen(false)} />
+      {hosted ? null : <Toaster position="bottom-center" toastOptions={{ className: "q-toast" }} />}
     </div>
   );
 }
@@ -1535,7 +2000,16 @@ function MarkerIcon({ color, highlighter }: { color: string; highlighter: boolea
     return (
       <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
         <g transform="rotate(-42 12 12)">
-          <rect x="4.5" y="3" width="15" height="11" rx="1.2" fill={color} stroke="#1B2330" strokeWidth="1" />
+          <rect
+            x="4.5"
+            y="3"
+            width="15"
+            height="11"
+            rx="1.2"
+            fill={color}
+            stroke="#1B2330"
+            strokeWidth="1"
+          />
           <rect x="4.5" y="11.2" width="15" height="2.2" fill="#1B2330" opacity="0.35" />
           <path d="M6 13.4h12l-1.4 5.2h-9.2z" fill={color} stroke="#1B2330" strokeWidth="1" />
         </g>
@@ -1557,7 +2031,16 @@ function EraserIcon() {
   return (
     <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true">
       <g transform="rotate(-42 12 12)">
-        <rect x="5" y="8" width="14" height="8" rx="1.2" fill="#F3C1BC" stroke="#1B2330" strokeWidth="1.2" />
+        <rect
+          x="5"
+          y="8"
+          width="14"
+          height="8"
+          rx="1.2"
+          fill="#F3C1BC"
+          stroke="#1B2330"
+          strokeWidth="1.2"
+        />
         <path d="M5 12.2h14" stroke="#1B2330" strokeWidth="1" />
       </g>
     </svg>

@@ -164,15 +164,21 @@ export async function destroyWindow(): Promise<void> {
 }
 
 /**
- * Tell the shell which file is on screen, or null when the open file has no path.
+ * Tell the shell which originals are open. An empty list means none.
  * `generation` lets a newer note win if an open and a close overlap.
- * The shell uses this only to refuse saving over that file. It is not the write path.
+ * The shell uses this only to refuse saving over those files. It is not the write path.
  */
-export async function noteOpenPdf(path: string | null, generation: number): Promise<void> {
+export async function noteOpenPdf(
+  paths: readonly (string | null)[],
+  generation: number,
+): Promise<void> {
   if (!desktopShell) return;
+  const list = paths.filter(
+    (path): path is string => typeof path === "string" && path.trim() !== "",
+  );
   const { invoke } = await import("@tauri-apps/api/core");
   try {
-    await invoke("note_open_pdf", { path, generation });
+    await invoke("note_open_pdf", { paths: list, generation });
   } catch (error) {
     throw new Error(
       invokeMessage(error, "Quill couldn't protect the original PDF from being overwritten."),
