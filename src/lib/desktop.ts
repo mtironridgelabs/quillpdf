@@ -68,6 +68,46 @@ export async function listenForOpenedPdfs(
   });
 }
 
+/**
+ * OS file drops. The Windows webview takes these as paths and does not give
+ * the page a File object. `hovering` follows the pointer entering and leaving.
+ * The paths still go through `queue_pdf_paths`, the same check as Explorer.
+ */
+export async function listenForFileDrops(
+  onDrop: (paths: string[]) => void,
+  onHover: (hovering: boolean) => void,
+): Promise<() => void> {
+  if (!desktopShell) return () => {};
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const kind = event.payload.type;
+    if (kind === "enter" || kind === "over") {
+      onHover(true);
+      return;
+    }
+    if (kind === "leave") {
+      onHover(false);
+      return;
+    }
+    onHover(false);
+    onDrop(event.payload.paths);
+  });
+}
+
+/**
+ * Queue dropped paths the way a second launch does. False means none of them
+ * was a readable PDF. The shell reads the bytes when the page drains the queue.
+ */
+export async function queueDroppedPdfs(paths: readonly string[]): Promise<boolean> {
+  if (!desktopShell) return false;
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    return await invoke<boolean>("queue_pdf_paths", { paths: [...paths] });
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Couldn't open that PDF."));
+  }
+}
+
 type RawField = { name?: string; status?: string; detail?: string };
 
 function fillStatus(status: string | undefined): FillStatus {

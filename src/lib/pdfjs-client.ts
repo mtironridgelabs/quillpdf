@@ -19,6 +19,8 @@ export function loadPdfjs() {
 export async function openPdfDocument(bytes: Uint8Array) {
   const pdfjs = await loadPdfjs();
   const task = pdfjs.getDocument({
+    // pdf.js transfers this buffer to its worker. A copy leaves the caller's bytes
+    // intact for Extract and Save a copy.
     data: bytes.slice(0),
     isEvalSupported: false,
     enableXfa: false,

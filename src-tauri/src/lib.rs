@@ -91,6 +91,28 @@ fn register_pdf_args(app: &AppHandle, args: &[String]) {
     focus_main(app);
 }
 
+/// Queue PDFs dropped on the window. Same checks as a launch from Explorer:
+/// each path must be an existing file whose extension is `.pdf`. The page then
+/// reads them through `take_opened_pdf`, which is also where the size cap is applied.
+/// Returns whether at least one readable PDF was in `paths`.
+#[tauri::command]
+fn queue_pdf_paths(app: AppHandle, paths: Vec<String>) -> Result<bool, String> {
+    let queue = app
+        .try_state::<LaunchQueue>()
+        .ok_or_else(|| "Quill couldn't read the open-file queue.".to_string())?;
+    let saw = {
+        let mut pending = queue
+            .pending
+            .lock()
+            .map_err(|_| "Quill couldn't read the open-file queue.".to_string())?;
+        enqueue_pdf_args(&mut pending, &paths)
+    };
+    if saw {
+        let _ = app.emit("quill-open-pdf", ());
+    }
+    Ok(saw)
+}
+
 /// Take the next PDF from Explorer and read it in this command.
 /// The size check and the read are not split across two invokes.
 /// `null` means the queue is empty. A file is a prefixed `{ name, path }` plus the bytes.
@@ -965,6 +987,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             take_opened_pdf,
+            queue_pdf_paths,
             note_open_pdf,
             save_pdf_copy,
             fill_locked_form,
@@ -1398,6 +1421,32 @@ mod tests {
         assert!(!enqueue_pdf_args(
             &mut pending,
             &["missing.pdf".to_string()],
+        ));
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn a_file_drop_uses_the_same_checks_as_explorer() {
+        let dir = ScratchDir::new("drop-pdfs");
+        let first = dir.path().join("a.pdf");
+        let second = dir.path().join("b.PDF");
+        fs::write(&first, b"%PDF-1.4\na").expect("seed");
+        fs::write(&second, b"%PDF-1.4\nb").expect("seed");
+        let mut pending = Vec::new();
+        let dropped = vec![
+            first.display().to_string(),
+            dir.path().join("notes.txt").display().to_string(),
+            second.display().to_string(),
+            first.display().to_string(),
+            dir.path().join("missing.pdf").display().to_string(),
+        ];
+        assert!(enqueue_pdf_args(&mut pending, &dropped));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], first.canonicalize().expect("first"));
+        assert_eq!(pending[1], second.canonicalize().expect("second"));
+        assert!(!enqueue_pdf_args(
+            &mut pending,
+            &[dir.path().join("picture.png").display().to_string()],
         ));
         assert_eq!(pending.len(), 2);
     }

@@ -73,6 +73,50 @@ describe("desktop shell contract", () => {
     assert.equal(UPDATER_PUBKEY_PATH, "plugins.updater.pubkey");
   });
 
+  it("lets a release build send PDF bytes on the IPC channel", () => {
+    const csp = conf.app.security.csp;
+    const connect = csp
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("connect-src "));
+    assert.ok(connect, csp);
+    const sources = connect.slice("connect-src ".length).split(/\s+/);
+    assert.ok(sources.includes("'self'"));
+    assert.ok(sources.includes("blob:"));
+    assert.ok(sources.includes("ipc:"));
+    assert.ok(sources.includes("http://ipc.localhost"));
+    assert.equal(sources.includes("*"), false);
+    assert.equal(
+      sources.some((source) => source.includes("*")),
+      false,
+    );
+    assert.notEqual(conf.app.windows[0].useHttpsScheme, true);
+    assert.equal(conf.app.security.devCsp, null);
+  });
+
+  it("keeps OS file drops on the same path check as Explorer", () => {
+    assert.equal(conf.app.windows[0].dragDropEnabled, true);
+    const rust = read("src-tauri/src/lib.rs");
+    const queueAt = rust.indexOf("fn queue_pdf_paths");
+    const takeAt = rust.indexOf("fn take_opened_pdf");
+    assert.ok(queueAt > 0 && takeAt > queueAt);
+    const queue = rust.slice(queueAt, takeAt);
+    assert.match(queue, /enqueue_pdf_args\(&mut pending, &paths\)/);
+    assert.equal(queue.includes("fs::read"), false);
+    assert.equal(queue.includes("read_capped_pdf"), false);
+    assert.match(rust, /queue_pdf_paths,/);
+    const capability = read("src-tauri/capabilities/default.json");
+    assert.equal(capability.includes("queue_pdf_paths"), false);
+    const desktop = read("src/lib/desktop.ts");
+    assert.match(desktop, /onDragDropEvent/);
+    assert.match(desktop, /invoke<boolean>\("queue_pdf_paths", \{ paths: \[\.\.\.paths\] \}\)/);
+    const workspace = read("src/components/quire/workspace.tsx");
+    assert.match(workspace, /listenForFileDrops/);
+    assert.match(workspace, /queueDroppedPdfs\(paths\)/);
+    assert.equal(workspace.includes("dataTransfer.files[0]"), false);
+    assert.equal(read("src/components/quire/reader.tsx").includes("dataTransfer.files[0]"), false);
+  });
+
   it("binds the dev server to loopback", () => {
     assert.match(pkg.scripts.dev, /--host 127\.0\.0\.1/);
     assert.equal(pkg.scripts.dev.includes("0.0.0.0"), false);
