@@ -1322,8 +1322,7 @@ export function Reader({
         event.stopPropagation();
         setDragging(false);
         onDragEndRef.current?.();
-        const file = event.dataTransfer.files[0];
-        if (file) void readFile(file);
+        for (const file of event.dataTransfer.files) void readFile(file);
       }}
     >
       {filling ? (

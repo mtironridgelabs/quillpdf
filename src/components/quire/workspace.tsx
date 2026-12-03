@@ -11,6 +11,7 @@ import {
   desktopShell,
   destroyWindow,
   dismissDefaultAppsPrompt,
+  listenForFileDropHover,
   listenForOpenedPdfs,
   noteOpenPdf,
   openDefaultApps,
@@ -232,6 +233,24 @@ export function Workspace() {
   }, [ingest]);
 
   useEffect(() => {
+    if (!desktopShell) return;
+    let stop = () => {};
+    let cancelled = false;
+    void listenForFileDropHover(setDragging)
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else stop = unlisten;
+      })
+      .catch((error) => {
+        toast.error(invokeMessage(error, "Couldn't open that PDF."));
+      });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
+
+  useEffect(() => {
     const onBefore = (event: BeforeUnloadEvent) => {
       if (!sessionRef.current.tabs.some((tab) => handles.current.get(tab.id)?.isDirty())) return;
       event.preventDefault();
@@ -372,8 +391,7 @@ export function Workspace() {
       onDrop={(event) => {
         event.preventDefault();
         setDragging(false);
-        const file = event.dataTransfer.files[0];
-        if (file) void ingestFile(file);
+        for (const file of event.dataTransfer.files) void ingestFile(file);
       }}
     >
       {showTabs ? (

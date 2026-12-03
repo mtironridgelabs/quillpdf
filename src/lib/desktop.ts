@@ -62,9 +62,28 @@ export async function listenForOpenedPdfs(
     }
   };
 
-  await pull();
-  return listen("quill-open-pdf", () => {
+  // Listen first. A drop or a second launch during the first pull sets `again`
+  // and is not missed between the pull and the subscription.
+  const unlisten = await listen("quill-open-pdf", () => {
     void pull();
+  });
+  await pull();
+  return unlisten;
+}
+
+/** Outline while files are dragged over the window. The shell opens a drop. */
+export async function listenForFileDropHover(
+  onHover: (hovering: boolean) => void,
+): Promise<() => void> {
+  if (!desktopShell) return () => {};
+  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+  return getCurrentWebview().onDragDropEvent((event) => {
+    const kind = event.payload.type;
+    if (kind === "enter" || kind === "over") {
+      onHover(true);
+      return;
+    }
+    if (kind === "leave" || kind === "drop") onHover(false);
   });
 }
 

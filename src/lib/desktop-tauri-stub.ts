@@ -23,6 +23,14 @@ export function listen(): Promise<() => void> {
   return Promise.resolve(() => {});
 }
 
+export function getCurrentWebview() {
+  return {
+    onDragDropEvent(): Promise<() => void> {
+      return Promise.resolve(() => {});
+    },
+  };
+}
+
 export function getCurrentWindow() {
   return {
     destroy(): Promise<void> {

@@ -91,6 +91,47 @@ fn register_pdf_args(app: &AppHandle, args: &[String]) {
     focus_main(app);
 }
 
+/// PDFs from an OS drop. An empty drop is ignored. Anything `pdf_from_arg`
+/// rejects, including a non-PDF in a mixed drop, is left out.
+fn dropped_pdf_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut accepted = Vec::new();
+    for path in paths {
+        let Some(pdf) = pdf_from_arg(&path.to_string_lossy()) else {
+            continue;
+        };
+        if !accepted.iter().any(|existing| existing == &pdf) {
+            accepted.push(pdf);
+        }
+    }
+    accepted
+}
+
+/// Queue PDFs the operating system dropped on the window. The page never
+/// chooses these paths. Reading still happens in `take_opened_pdf`.
+fn open_dropped_pdfs(app: &AppHandle, paths: &[PathBuf]) {
+    let accepted = dropped_pdf_paths(paths);
+    if accepted.is_empty() {
+        return;
+    }
+    let args: Vec<String> = accepted
+        .iter()
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    let mut saw_pdf = false;
+    if let Some(queue) = app.try_state::<LaunchQueue>() {
+        if let Ok(mut pending) = queue.pending.lock() {
+            saw_pdf = enqueue_pdf_args(&mut pending, &args);
+        }
+    }
+    if saw_pdf {
+        let _ = app.emit("quill-open-pdf", ());
+    }
+    focus_main(app);
+}
+
 /// Take the next PDF from Explorer and read it in this command.
 /// The size check and the read are not split across two invokes.
 /// `null` means the queue is empty. A file is a prefixed `{ name, path }` plus the bytes.
@@ -959,6 +1000,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .on_window_event(|window, event| {
+            // A drop on the window content is delivered here, not as a webview event.
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                open_dropped_pdfs(window.app_handle(), paths);
+            }
+        })
         .setup(|app| {
             register_pdf_args(app.handle(), &std::env::args().collect::<Vec<_>>());
             Ok(())
@@ -978,8 +1025,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_pdf_copies, commit_pdf_copy, enqueue_pdf_args, is_network_or_device_path,
-        is_reserved_windows_name, local_pdf_destination, pack_prefixed, pack_prefixed_capped,
+        commit_pdf_copies, commit_pdf_copy, dropped_pdf_paths, enqueue_pdf_args,
+        is_network_or_device_path, is_reserved_windows_name, local_pdf_destination, pack_prefixed,
+        pack_prefixed_capped,
         pdf_from_arg, read_bounded, read_capped_pdf, read_pdf_bounded, reject_pdf_len,
         release_save, remember_open, require_pdf_bytes, split_prefixed, suggested_pdf_name,
         write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
@@ -1400,6 +1448,39 @@ mod tests {
             &["missing.pdf".to_string()],
         ));
         assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn a_drop_keeps_only_pdfs_and_ignores_an_empty_drop() {
+        assert!(dropped_pdf_paths(&[]).is_empty());
+        let dir = ScratchDir::new("drop-pdfs");
+        let first = dir.path().join("a.pdf");
+        let second = dir.path().join("b.PDF");
+        fs::write(&first, b"%PDF-1.4\na").expect("seed");
+        fs::write(&second, b"%PDF-1.4\nb").expect("seed");
+        let dropped = vec![
+            first.clone(),
+            dir.path().join("notes.txt"),
+            second.clone(),
+            first.clone(),
+            dir.path().join("missing.pdf"),
+            dir.path().join("picture.png"),
+        ];
+        let accepted = dropped_pdf_paths(&dropped);
+        assert_eq!(
+            accepted,
+            vec![
+                first.canonicalize().expect("first"),
+                second.canonicalize().expect("second"),
+            ]
+        );
+        let mut pending = Vec::new();
+        let args: Vec<String> = accepted
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        assert!(enqueue_pdf_args(&mut pending, &args));
+        assert_eq!(pending, accepted);
     }
 
     struct Probe<R> {
