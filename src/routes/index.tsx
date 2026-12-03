@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { Reader } from "@/components/quire/reader";
+import { Workspace } from "@/components/quire/workspace";
 
 export const Route = createFileRoute("/")({
-  component: Reader,
+  component: Workspace,
 });

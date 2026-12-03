@@ -16,17 +16,19 @@ const NETWORK_SAVE: &str =
 const OPEN_ORIGINAL: &str =
     "Quill won't overwrite the PDF you have open. Choose a different name for the copy.";
 
-/// Latest PDF the shell was asked to open, and the file the page is actually showing.
+/// PDFs the shell was asked to open, in order, and the originals the page has open.
 struct LaunchQueue {
-    pending: Mutex<Option<PathBuf>>,
+    pending: Mutex<Vec<PathBuf>>,
     open: Mutex<OpenDocument>,
 }
 
-/// The open original, with a generation so a late note cannot overwrite a newer one.
-/// `saves` counts save dialogs that have already snapshotted `path`.
+/// Open originals. A generation so a late note cannot overwrite a newer one.
+/// `paths` is what a save refuses to overwrite. `live` is what the page still has open.
+/// `saves` counts save dialogs that have already snapshotted `paths`.
 struct OpenDocument {
     generation: u64,
-    path: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+    live: Vec<PathBuf>,
     saves: u32,
 }
 
@@ -62,13 +64,28 @@ fn focus_main(app: &AppHandle) {
     }
 }
 
-fn register_pdf_args(app: &AppHandle, args: &[String]) {
-    if let Some(path) = args.iter().filter_map(|arg| pdf_from_arg(arg)).last() {
-        if let Some(queue) = app.try_state::<LaunchQueue>() {
-            if let Ok(mut pending) = queue.pending.lock() {
-                *pending = Some(path);
-            }
+/// Queue every readable PDF in `args`. A path already waiting is not added again.
+/// Returns whether `args` contained at least one readable PDF.
+fn enqueue_pdf_args(pending: &mut Vec<PathBuf>, args: &[String]) -> bool {
+    let mut saw_pdf = false;
+    for path in args.iter().filter_map(|arg| pdf_from_arg(arg)) {
+        saw_pdf = true;
+        if pending.iter().any(|existing| existing == &path) {
+            continue;
         }
+        pending.push(path);
+    }
+    saw_pdf
+}
+
+fn register_pdf_args(app: &AppHandle, args: &[String]) {
+    let mut saw_pdf = false;
+    if let Some(queue) = app.try_state::<LaunchQueue>() {
+        if let Ok(mut pending) = queue.pending.lock() {
+            saw_pdf = enqueue_pdf_args(&mut pending, args);
+        }
+    }
+    if saw_pdf {
         let _ = app.emit("quill-open-pdf", ());
     }
     focus_main(app);
@@ -77,13 +94,20 @@ fn register_pdf_args(app: &AppHandle, args: &[String]) {
 /// Take the next PDF from Explorer and read it in this command.
 /// The size check and the read are not split across two invokes.
 /// `null` means the queue is empty. A file is a prefixed `{ name, path }` plus the bytes.
+/// A failed read consumes only this path. The page takes the next file on its own.
 #[tauri::command]
 fn take_opened_pdf(queue: State<LaunchQueue>) -> Result<tauri::ipc::InvokeResponseBody, String> {
-    let path = queue
-        .pending
-        .lock()
-        .map_err(|_| "Quill couldn't read the open-file queue.".to_string())?
-        .take();
+    let path = {
+        let mut pending = queue
+            .pending
+            .lock()
+            .map_err(|_| "Quill couldn't read the open-file queue.".to_string())?;
+        if pending.is_empty() {
+            None
+        } else {
+            Some(pending.remove(0))
+        }
+    };
     let Some(path) = path else {
         return Ok(tauri::ipc::InvokeResponseBody::Json("null".into()));
     };
@@ -103,12 +127,14 @@ fn take_opened_pdf(queue: State<LaunchQueue>) -> Result<tauri::ipc::InvokeRespon
     Ok(tauri::ipc::InvokeResponseBody::Raw(packed))
 }
 
-/// The page reports which file is on screen. A later note wins, so a close that
-/// races with an open cannot leave the closed file marked as current.
+/// The page reports every original it has open. A later note wins, so a close
+/// that races with an open cannot leave a closed file marked current.
+/// Paths dropped while a save dialog is up stay protected until that save
+/// finishes, then only the files still open remain protected.
 #[tauri::command]
 fn note_open_pdf(
     queue: State<LaunchQueue>,
-    path: Option<String>,
+    paths: Vec<String>,
     generation: u64,
 ) -> Result<(), String> {
     let open = queue
@@ -119,17 +145,35 @@ fn note_open_pdf(
         return Ok(());
     }
     drop(open);
-    // A failed resolve still replaces the previous file. Leaving the old path in place
-    // would protect a PDF that is no longer the one on screen.
-    let (remembered, failed) = match remembered_open_file(path.as_deref()) {
-        Ok(path) => (path, None),
-        Err(err) => (None, Some(err)),
-    };
+    let mut resolved = Vec::new();
+    let mut failed: Option<String> = None;
+    for path in &paths {
+        match remembered_open_file(Some(path)) {
+            Ok(Some(canonical)) => {
+                if !resolved.iter().any(|existing| existing == &canonical) {
+                    resolved.push(canonical);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                if failed.is_none() {
+                    failed = Some(err);
+                }
+            }
+        }
+    }
     let mut open = queue
         .open
         .lock()
         .map_err(|_| "Quill couldn't remember the open PDF.".to_string())?;
-    remember_open(&mut open, generation, remembered, failed.is_some());
+    let requested = paths.iter().any(|path| !path.trim().is_empty());
+    if failed.is_some() && resolved.is_empty() && requested {
+        // Nothing we were asked to protect could be checked. Drop the previous
+        // set, even during a save: those files are no longer the ones on screen.
+        remember_open(&mut open, generation, None, true);
+    } else {
+        remember_open(&mut open, generation, Some(resolved), false);
+    }
     match failed {
         Some(err) => Err(err),
         None => Ok(()),
@@ -149,9 +193,10 @@ fn save_pdf_copy(
     let save: SaveMeta =
         serde_json::from_slice(meta).map_err(|_| "Couldn't read the PDF bytes.".to_string())?;
     let suggested = suggested_pdf_name(&save.filename);
-    // Taken before the dialog. Closing the document while the dialog is up must not
-    // change which file this save is protecting.
-    let open = begin_save(&app)?;
+    // Taken before the dialog. Closing a tab while the dialog is up must not
+    // change which files this save is protecting. Files opened during the dialog
+    // are included again at the end, so a new tab is protected too.
+    let snapshot = begin_save(&app)?;
     let _save = SaveInFlight(&app);
     // Async commands are not on the window thread, so the blocking dialog is the one that won't deadlock.
     let picked = app
@@ -168,7 +213,8 @@ fn save_pdf_copy(
         .into_path()
         .map_err(|_| "Choose a folder on this computer.".to_string())?;
     let destination = local_pdf_destination(&path)?;
-    commit_pdf_copy(open.as_deref(), &destination, bytes)?;
+    let live = current_open_paths(&app)?;
+    commit_pdf_copies(&union_paths(snapshot, live), &destination, bytes)?;
     Ok(Some(destination.display().to_string()))
 }
 
@@ -181,17 +227,37 @@ impl Drop for SaveInFlight<'_> {
     }
 }
 
-fn begin_save(app: &AppHandle) -> Result<Option<PathBuf>, String> {
+fn begin_save(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
     with_open_document(app, |open| {
         open.saves = open.saves.saturating_add(1);
-        open.path.clone()
+        open.paths.clone()
     })
 }
 
+fn current_open_paths(app: &AppHandle) -> Result<Vec<PathBuf>, String> {
+    with_open_document(app, |open| open.paths.clone())
+}
+
+fn union_paths(mut base: Vec<PathBuf>, more: Vec<PathBuf>) -> Vec<PathBuf> {
+    for path in more {
+        if !base.iter().any(|existing| existing == &path) {
+            base.push(path);
+        }
+    }
+    base
+}
+
 fn end_save(app: &AppHandle) {
-    let _ = with_open_document(app, |open| {
-        open.saves = open.saves.saturating_sub(1);
-    });
+    let _ = with_open_document(app, release_save);
+}
+
+/// Drop the save count. When the last save finishes, stop protecting files
+/// the page already closed.
+fn release_save(open: &mut OpenDocument) {
+    open.saves = open.saves.saturating_sub(1);
+    if open.saves == 0 {
+        open.paths = open.live.clone();
+    }
 }
 
 fn with_open_document<T>(
@@ -228,19 +294,36 @@ fn remembered_open_file(path: Option<&str>) -> Result<Option<PathBuf>, String> {
 fn remember_open(
     open: &mut OpenDocument,
     generation: u64,
-    path: Option<PathBuf>,
+    paths: Option<Vec<PathBuf>>,
     clear_during_save: bool,
 ) {
     if generation < open.generation {
         return;
     }
     open.generation = generation;
-    // A close while the save dialog is up must keep the file that save already snapshotted.
-    // A failed open still clears it: that PDF is no longer the one on screen.
-    if path.is_none() && open.saves > 0 && !clear_during_save {
+    // A failed open still clears the set, even during a save: those PDFs are
+    // no longer on screen, and the in-flight save already snapshotted its paths.
+    if clear_during_save && paths.is_none() {
+        open.live.clear();
+        open.paths.clear();
         return;
     }
-    open.path = path;
+    let next = paths.unwrap_or_default();
+    open.live = next.clone();
+    // A close while the save dialog is up must keep the files that save already
+    // snapshotted. `live` records the close so the protection ends with the save.
+    if open.saves > 0 && !clear_during_save {
+        open.paths = union_paths(std::mem::take(&mut open.paths), next);
+        return;
+    }
+    open.paths = next;
+}
+
+fn commit_pdf_copies(open: &[PathBuf], destination: &Path, bytes: &[u8]) -> Result<(), String> {
+    for path in open {
+        refuse_open_original(Some(path.as_path()), destination)?;
+    }
+    write_pdf_atomically(destination, bytes)
 }
 
 fn commit_pdf_copy(open: Option<&Path>, destination: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -865,10 +948,11 @@ pub fn run() {
             register_pdf_args(app, &args);
         }))
         .manage(LaunchQueue {
-            pending: Mutex::new(None),
+            pending: Mutex::new(Vec::new()),
             open: Mutex::new(OpenDocument {
                 generation: 0,
-                path: None,
+                paths: Vec::new(),
+                live: Vec::new(),
                 saves: 0,
             }),
         })
@@ -894,10 +978,11 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_pdf_copy, is_network_or_device_path, is_reserved_windows_name,
-        local_pdf_destination, pack_prefixed, pack_prefixed_capped, pdf_from_arg, read_bounded,
-        read_capped_pdf, read_pdf_bounded, reject_pdf_len, remember_open, require_pdf_bytes,
-        split_prefixed, suggested_pdf_name, write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
+        commit_pdf_copies, commit_pdf_copy, enqueue_pdf_args, is_network_or_device_path,
+        is_reserved_windows_name, local_pdf_destination, pack_prefixed, pack_prefixed_capped,
+        pdf_from_arg, read_bounded, read_capped_pdf, read_pdf_bounded, reject_pdf_len,
+        release_save, remember_open, require_pdf_bytes, split_prefixed, suggested_pdf_name,
+        write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
     };
     use std::cell::Cell;
     use std::fs;
@@ -1193,31 +1278,38 @@ mod tests {
     fn an_older_open_file_note_does_not_replace_a_newer_one() {
         let mut open = OpenDocument {
             generation: 0,
-            path: None,
+            paths: Vec::new(),
+            live: Vec::new(),
             saves: 0,
         };
         let first = PathBuf::from("/tmp/a.pdf");
         let second = PathBuf::from("/tmp/b.pdf");
-        remember_open(&mut open, 2, Some(second.clone()), false);
-        remember_open(&mut open, 1, Some(first), false);
-        assert_eq!(open.path.as_deref(), Some(second.as_path()));
-        remember_open(&mut open, 3, None, false);
-        assert_eq!(open.path, None);
+        remember_open(&mut open, 2, Some(vec![second.clone()]), false);
+        remember_open(&mut open, 1, Some(vec![first]), false);
+        assert_eq!(open.paths, vec![second]);
+        remember_open(&mut open, 3, Some(vec![]), false);
+        assert!(open.paths.is_empty());
     }
 
     #[test]
     fn a_failed_open_note_clears_the_previous_file() {
         let mut open = OpenDocument {
             generation: 1,
-            path: Some(PathBuf::from("/tmp/old.pdf")),
+            paths: vec![PathBuf::from("/tmp/old.pdf")],
+            live: vec![PathBuf::from("/tmp/old.pdf")],
             saves: 0,
         };
         remember_open(&mut open, 2, None, true);
-        assert_eq!(open.path, None);
+        assert!(open.paths.is_empty());
         assert_eq!(open.generation, 2);
-        remember_open(&mut open, 4, Some(PathBuf::from("/tmp/new.pdf")), false);
+        remember_open(
+            &mut open,
+            4,
+            Some(vec![PathBuf::from("/tmp/new.pdf")]),
+            false,
+        );
         remember_open(&mut open, 3, None, true);
-        assert_eq!(open.path.as_deref(), Some(Path::new("/tmp/new.pdf")));
+        assert_eq!(open.paths, vec![PathBuf::from("/tmp/new.pdf")]);
     }
 
     #[test]
@@ -1225,15 +1317,89 @@ mod tests {
         let kept = PathBuf::from("/tmp/open.pdf");
         let mut open = OpenDocument {
             generation: 1,
-            path: Some(kept.clone()),
+            paths: vec![kept.clone()],
+            live: vec![kept.clone()],
             saves: 1,
         };
-        remember_open(&mut open, 2, None, false);
-        assert_eq!(open.path.as_deref(), Some(kept.as_path()));
+        remember_open(&mut open, 2, Some(vec![]), false);
+        assert_eq!(open.paths, vec![kept.clone()]);
+        assert!(open.live.is_empty());
         assert_eq!(open.generation, 2);
-        open.saves = 0;
-        remember_open(&mut open, 3, None, false);
-        assert_eq!(open.path, None);
+        release_save(&mut open);
+        assert!(open.paths.is_empty());
+        assert_eq!(open.saves, 0);
+    }
+
+    #[test]
+    fn a_save_refuses_every_open_original() {
+        let dir = ScratchDir::new("save-open-many");
+        let first = dir.path().join("a.pdf");
+        let second = dir.path().join("b.pdf");
+        fs::write(&first, b"%PDF-1.4\na").expect("seed");
+        fs::write(&second, b"%PDF-1.4\nb").expect("seed");
+        let open = vec![
+            first.canonicalize().expect("canonical"),
+            second.canonicalize().expect("canonical"),
+        ];
+        let err = commit_pdf_copies(&open, &second, b"%PDF-1.4\nno").expect_err("second file");
+        assert!(err.contains("won't overwrite"));
+        assert_eq!(fs::read(&second).expect("second"), b"%PDF-1.4\nb");
+        let err = commit_pdf_copies(&open, &first, b"%PDF-1.4\nno").expect_err("first file");
+        assert!(err.contains("won't overwrite"));
+        let copy = dir.path().join("c.pdf");
+        commit_pdf_copies(&open, &copy, b"%PDF-1.4\nc").expect("other file");
+        assert_eq!(fs::read(&copy).expect("copy"), b"%PDF-1.4\nc");
+        assert_eq!(fs::read(&first).expect("first"), b"%PDF-1.4\na");
+    }
+
+    #[test]
+    fn a_close_during_save_keeps_every_open_file() {
+        let first = PathBuf::from("/tmp/a.pdf");
+        let second = PathBuf::from("/tmp/b.pdf");
+        let mut open = OpenDocument {
+            generation: 1,
+            paths: vec![first.clone(), second.clone()],
+            live: vec![first.clone(), second.clone()],
+            saves: 1,
+        };
+        remember_open(&mut open, 2, Some(vec![second.clone()]), false);
+        assert_eq!(open.paths, vec![first, second.clone()]);
+        assert_eq!(open.live, vec![second.clone()]);
+        assert_eq!(open.generation, 2);
+        release_save(&mut open);
+        assert_eq!(open.paths, vec![second]);
+    }
+
+    #[test]
+    fn queues_each_pdf_argument_once() {
+        let dir = ScratchDir::new("queue-pdfs");
+        let first = dir.path().join("a.pdf");
+        let second = dir.path().join("b.pdf");
+        fs::write(&first, b"%PDF-1.4\na").expect("seed");
+        fs::write(&second, b"%PDF-1.4\nb").expect("seed");
+        let mut pending = Vec::new();
+        let args = vec![
+            "quill.exe".to_string(),
+            "--no-default-features".to_string(),
+            first.display().to_string(),
+            "notes.txt".to_string(),
+            second.display().to_string(),
+            first.display().to_string(),
+        ];
+        assert!(enqueue_pdf_args(&mut pending, &args));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0], first.canonicalize().expect("first"));
+        assert_eq!(pending[1], second.canonicalize().expect("second"));
+        assert!(enqueue_pdf_args(
+            &mut pending,
+            &[first.display().to_string()]
+        ));
+        assert_eq!(pending.len(), 2);
+        assert!(!enqueue_pdf_args(
+            &mut pending,
+            &["missing.pdf".to_string()],
+        ));
+        assert_eq!(pending.len(), 2);
     }
 
     struct Probe<R> {
