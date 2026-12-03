@@ -24,6 +24,7 @@ import {
   activateTab,
   closeNeedsConfirm,
   cycleTab,
+  dialogAfterTabs,
   drainHeldOpens,
   emptySession,
   holdIncomingOpen,
@@ -172,6 +173,11 @@ export function Workspace() {
     if (tabCount === 0) {
       document.title = "Quill";
       setChrome(true);
+      const dialog = dialogAfterTabs(tabCount, dialogRef.current);
+      if (dialog !== dialogRef.current) {
+        dialogRef.current = dialog;
+        setDialogOpen(dialog);
+      }
     }
     if (removed) flushHeld();
   }, [tabCount, flushHeld]);
@@ -437,10 +443,9 @@ export function Workspace() {
               }}
               onDirty={(dirty) => setSession((current) => markDirty(current, tab.id, dirty))}
               onIdentity={async (name, sourcePath) => {
-                let paths: string[] = [];
+                const paths = openPaths(renameTab(sessionRef.current, tab.id, name, sourcePath));
                 setSession((current) => {
                   const next = renameTab(current, tab.id, name, sourcePath);
-                  paths = openPaths(next);
                   sessionRef.current = next;
                   return next;
                 });

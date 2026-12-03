@@ -88,6 +88,15 @@ export function holdIncomingOpen(blocked: {
 }
 
 /**
+ * A closed last tab takes its leave prompt with it. No Reader remains to report
+ * that the dialog closed, so the window must drop that flag itself.
+ */
+export function dialogAfterTabs(tabCount: number, dialog: boolean): boolean {
+  if (tabCount === 0) return false;
+  return dialog;
+}
+
+/**
  * Apply queued opens. A file that is already showing is skipped.
  * Focusing some other open tab does not stop the drain.
  * One new tab is opened, and the rest stay queued so that tab can finish loading.

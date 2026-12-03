@@ -10,6 +10,7 @@ import {
   cycleTab,
   emptySession,
   markDirty,
+  dialogAfterTabs,
   drainHeldOpens,
   holdIncomingOpen,
   openFile,
@@ -74,6 +75,42 @@ describe("held opens", () => {
       ["a", "b"],
     );
     assert.equal(drained.session.activeId, "b");
+  });
+
+  it("opens another file after the last dirty tab is closed from the leave prompt", () => {
+    let session = openFile(
+      emptySession(),
+      { name: "draft.pdf", sourcePath: "/draft.pdf" },
+      "draft",
+    ).session;
+    session = markDirty(session, "draft", true);
+    assert.equal(closeNeedsConfirm(session, "draft"), true);
+
+    const waiting = [{ name: "next.pdf", sourcePath: "/next.pdf" }];
+    const duringPrompt = drainHeldOpens(
+      session,
+      waiting,
+      holdIncomingOpen({ busy: false, dialog: true, closing: false }),
+      () => "next",
+    );
+    assert.equal(duringPrompt.opened, null);
+    assert.equal(duringPrompt.held.length, 1);
+
+    session = removeTab(session, "draft");
+    const dialog = dialogAfterTabs(session.tabs.length, true);
+    assert.equal(session.tabs.length, 0);
+    assert.equal(dialog, false);
+
+    const opened = drainHeldOpens(
+      session,
+      duringPrompt.held,
+      holdIncomingOpen({ busy: false, dialog, closing: false }),
+      () => "next",
+    );
+    assert.equal(opened.opened?.file.name, "next.pdf");
+    assert.equal(opened.session.activeId, "next");
+    assert.equal(opened.session.tabs[0]?.name, "next.pdf");
+    assert.deepEqual(opened.held, []);
   });
 
   it("does not open a queued PDF during a leave prompt or while the window is closing", () => {
