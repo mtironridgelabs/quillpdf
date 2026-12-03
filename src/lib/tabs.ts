@@ -76,6 +76,45 @@ function normalizeOpenPath(path: string): string {
   return windows ? unified.toLowerCase() : unified;
 }
 
+export type HeldFile = OpenFile;
+
+/** Queue an incoming PDF instead of focusing it while the window is busy, prompting, or quitting. */
+export function holdIncomingOpen(blocked: {
+  busy: boolean;
+  dialog: boolean;
+  closing: boolean;
+}): boolean {
+  return blocked.busy || blocked.dialog || blocked.closing;
+}
+
+/**
+ * Apply queued opens. A file that is already showing is skipped.
+ * Focusing some other open tab does not stop the drain.
+ * One new tab is opened, and the rest stay queued so that tab can finish loading.
+ * `blocked` leaves the queue untouched.
+ */
+export function drainHeldOpens<T extends OpenFile>(
+  session: TabSession,
+  held: readonly T[],
+  blocked: boolean,
+  nextId: () => string,
+): { session: TabSession; held: T[]; opened: { file: T; tabId: string } | null } {
+  if (blocked) return { session, held: [...held], opened: null };
+  let current = session;
+  const rest = [...held];
+  while (rest.length > 0) {
+    const next = rest.shift();
+    if (!next) break;
+    const result = openFile(current, next, nextId());
+    if (result.action === "focus") {
+      current = result.session;
+      continue;
+    }
+    return { session: result.session, held: rest, opened: { file: next, tabId: result.tabId } };
+  }
+  return { session: current, held: rest, opened: null };
+}
+
 export function openFile(session: TabSession, file: OpenFile, id: string): OpenResult {
   if (file.sourcePath) {
     const existing = session.tabs.find((tab) => sameOpenPath(tab.sourcePath, file.sourcePath));

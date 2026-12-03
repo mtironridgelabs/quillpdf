@@ -24,7 +24,9 @@ import {
   activateTab,
   closeNeedsConfirm,
   cycleTab,
+  drainHeldOpens,
   emptySession,
+  holdIncomingOpen,
   markDirty,
   openFile,
   openPaths,
@@ -49,6 +51,7 @@ export function Workspace() {
   const allowClose = useRef(false);
   const closingWindow = useRef(false);
   const pendingClose = useRef<string | null>(null);
+  const activeWaiters = useRef(new Set<(id: string | null) => void>());
   const [chrome, setChrome] = useState(true);
   const [dialogOpen, setDialogOpen] = useState(false);
   const dialogRef = useRef(false);
@@ -83,16 +86,34 @@ export function Workspace() {
 
   const flushHeld = useCallback(() => {
     const active = handles.current.get(sessionRef.current.activeId ?? "");
-    if (active?.isBusy()) return;
-    const next = heldOpens.current.shift();
-    if (!next) return;
-    commitOpen(next.name, next.bytes, next.sourcePath);
-  }, [commitOpen]);
+    const blocked = holdIncomingOpen({
+      busy: Boolean(active?.isBusy()),
+      dialog: dialogRef.current,
+      closing: closingWindow.current,
+    });
+    const drained = drainHeldOpens(sessionRef.current, heldOpens.current, blocked, () =>
+      crypto.randomUUID(),
+    );
+    heldOpens.current = drained.held;
+    if (drained.opened) launches.current.set(drained.opened.tabId, drained.opened.file);
+    if (drained.session !== sessionRef.current) {
+      sessionRef.current = drained.session;
+      setSession(drained.session);
+    }
+  }, []);
+  const flushHeldRef = useRef(flushHeld);
+  flushHeldRef.current = flushHeld;
 
   const ingest = useCallback(
     (name: string, bytes: Uint8Array, sourcePath: string | null) => {
       const active = handles.current.get(sessionRef.current.activeId ?? "");
-      if (active?.isBusy()) {
+      if (
+        holdIncomingOpen({
+          busy: Boolean(active?.isBusy()),
+          dialog: dialogRef.current,
+          closing: closingWindow.current,
+        })
+      ) {
         heldOpens.current.push({ name, bytes, sourcePath });
         toast("Quill will open that PDF when this one finishes.");
         return;
@@ -136,18 +157,31 @@ export function Workspace() {
 
   useEffect(() => {
     const id = pendingClose.current;
-    if (!id) return;
-    pendingClose.current = null;
-    if (session.activeId !== id) return;
-    void handles.current.get(id)?.confirmLeave("document");
+    if (id) {
+      pendingClose.current = null;
+      if (session.activeId === id) void handles.current.get(id)?.confirmLeave("document");
+    }
+    for (const waiter of [...activeWaiters.current]) waiter(session.activeId);
   }, [session.activeId]);
 
+  const tabCount = session.tabs.length;
+  const prevTabCount = useRef(tabCount);
   useEffect(() => {
-    if (session.tabs.length === 0) {
+    const removed = tabCount < prevTabCount.current;
+    prevTabCount.current = tabCount;
+    if (tabCount === 0) {
       document.title = "Quill";
       setChrome(true);
     }
-  }, [session.tabs.length]);
+    if (removed) flushHeld();
+  }, [tabCount, flushHeld]);
+
+  const prevDialog = useRef(dialogOpen);
+  useEffect(() => {
+    const wasOpen = prevDialog.current;
+    prevDialog.current = dialogOpen;
+    if (wasOpen && !dialogOpen) flushHeld();
+  }, [dialogOpen, flushHeld]);
 
   const pathKey = openPaths(session).join("\n");
   useEffect(() => {
@@ -253,9 +287,16 @@ export function Workspace() {
               ];
               for (const tab of dirtyTabs) {
                 setSession((current) => activateTab(current, tab.id));
-                await new Promise((resolve) => {
-                  requestAnimationFrame(() => resolve(undefined));
-                });
+                if (sessionRef.current.activeId !== tab.id) {
+                  await new Promise<void>((resolve) => {
+                    const waiter = (activeId: string | null) => {
+                      if (activeId !== tab.id) return;
+                      activeWaiters.current.delete(waiter);
+                      resolve();
+                    };
+                    activeWaiters.current.add(waiter);
+                  });
+                }
                 const result = await handles.current.get(tab.id)?.confirmLeave("window");
                 if (result !== "discarded" && result !== "saved") return;
               }
@@ -268,6 +309,7 @@ export function Workspace() {
               }
             } finally {
               closingWindow.current = false;
+              flushHeldRef.current();
             }
           })();
         }),
@@ -395,10 +437,14 @@ export function Workspace() {
               }}
               onDirty={(dirty) => setSession((current) => markDirty(current, tab.id, dirty))}
               onIdentity={async (name, sourcePath) => {
-                const next = renameTab(sessionRef.current, tab.id, name, sourcePath);
-                sessionRef.current = next;
-                setSession(next);
-                await protect(openPaths(next));
+                let paths: string[] = [];
+                setSession((current) => {
+                  const next = renameTab(current, tab.id, name, sourcePath);
+                  paths = openPaths(next);
+                  sessionRef.current = next;
+                  return next;
+                });
+                await protect(paths);
               }}
               onEditor={(editor) => setSession((current) => patchEditor(current, tab.id, editor))}
               onClosed={() => {

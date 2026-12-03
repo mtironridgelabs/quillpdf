@@ -10,6 +10,8 @@ import {
   cycleTab,
   emptySession,
   markDirty,
+  drainHeldOpens,
+  holdIncomingOpen,
   openFile,
   openPaths,
   patchEditor,
@@ -32,6 +34,61 @@ function editor(patch: Partial<EditorSnapshot> = {}): EditorSnapshot {
     ...patch,
   };
 }
+
+describe("held opens", () => {
+  it("opens the next PDF after the last tab is gone", () => {
+    const drained = drainHeldOpens(
+      emptySession(),
+      [
+        { name: "a.pdf", sourcePath: "/a.pdf" },
+        { name: "b.pdf", sourcePath: "/b.pdf" },
+      ],
+      false,
+      () => "a",
+    );
+    assert.equal(drained.opened?.tabId, "a");
+    assert.equal(drained.opened?.file.name, "a.pdf");
+    assert.equal(drained.session.activeId, "a");
+    assert.deepEqual(
+      drained.held.map((file) => file.name),
+      ["b.pdf"],
+    );
+  });
+
+  it("skips a file that is already the active tab and opens the one after it", () => {
+    const session = openFile(emptySession(), { name: "a.pdf", sourcePath: "/a.pdf" }, "a").session;
+    const drained = drainHeldOpens(
+      session,
+      [
+        { name: "a.pdf", sourcePath: "/a.pdf" },
+        { name: "b.pdf", sourcePath: "/b.pdf" },
+      ],
+      false,
+      () => "b",
+    );
+    assert.equal(drained.opened?.file.name, "b.pdf");
+    assert.equal(drained.opened?.tabId, "b");
+    assert.deepEqual(drained.held, []);
+    assert.deepEqual(
+      drained.session.tabs.map((tab) => tab.id),
+      ["a", "b"],
+    );
+    assert.equal(drained.session.activeId, "b");
+  });
+
+  it("does not open a queued PDF during a leave prompt or while the window is closing", () => {
+    const session = openFile(emptySession(), { name: "a.pdf", sourcePath: "/a.pdf" }, "a").session;
+    const held = [{ name: "b.pdf", sourcePath: "/b.pdf" }];
+    assert.equal(holdIncomingOpen({ busy: false, dialog: true, closing: false }), true);
+    assert.equal(holdIncomingOpen({ busy: false, dialog: false, closing: true }), true);
+    assert.equal(holdIncomingOpen({ busy: true, dialog: false, closing: false }), true);
+    assert.equal(holdIncomingOpen({ busy: false, dialog: false, closing: false }), false);
+    const drained = drainHeldOpens(session, held, true, () => "b");
+    assert.equal(drained.opened, null);
+    assert.equal(drained.session, session);
+    assert.deepEqual(drained.held, held);
+  });
+});
 
 describe("pdf tabs", () => {
   it("treats the same Windows path as one file and keeps other paths distinct", () => {
