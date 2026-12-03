@@ -11,10 +11,9 @@ import {
   desktopShell,
   destroyWindow,
   dismissDefaultAppsPrompt,
-  listenForFileDrops,
+  listenForFileDropHover,
   listenForOpenedPdfs,
   noteOpenPdf,
-  queueDroppedPdfs,
   openDefaultApps,
   shouldPromptForDefaultApps,
 } from "@/lib/desktop";
@@ -237,15 +236,7 @@ export function Workspace() {
     if (!desktopShell) return;
     let stop = () => {};
     let cancelled = false;
-    void listenForFileDrops((paths) => {
-      void queueDroppedPdfs(paths)
-        .then((sawPdf) => {
-          if (!sawPdf) toast.error("Choose a PDF.");
-        })
-        .catch((error) => {
-          toast.error(invokeMessage(error, "Couldn't open that PDF."));
-        });
-    }, setDragging)
+    void listenForFileDropHover(setDragging)
       .then((unlisten) => {
         if (cancelled) unlisten();
         else stop = unlisten;

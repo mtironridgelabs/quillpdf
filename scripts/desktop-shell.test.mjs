@@ -94,27 +94,41 @@ describe("desktop shell contract", () => {
     assert.equal(conf.app.security.devCsp, null);
   });
 
-  it("keeps OS file drops on the same path check as Explorer", () => {
+  it("opens an OS drop in the shell and listens before the first pull", () => {
     assert.equal(conf.app.windows[0].dragDropEnabled, true);
     const rust = read("src-tauri/src/lib.rs");
-    const queueAt = rust.indexOf("fn queue_pdf_paths");
-    const takeAt = rust.indexOf("fn take_opened_pdf");
-    assert.ok(queueAt > 0 && takeAt > queueAt);
-    const queue = rust.slice(queueAt, takeAt);
-    assert.match(queue, /enqueue_pdf_args\(&mut pending, &paths\)/);
-    assert.equal(queue.includes("fs::read"), false);
-    assert.equal(queue.includes("read_capped_pdf"), false);
-    assert.match(rust, /queue_pdf_paths,/);
-    const capability = read("src-tauri/capabilities/default.json");
-    assert.equal(capability.includes("queue_pdf_paths"), false);
+    assert.equal(rust.includes("fn queue_pdf_paths"), false);
+    assert.equal(rust.includes("queue_pdf_paths,"), false);
+    const handler = rust.slice(
+      rust.indexOf("fn open_dropped_pdfs"),
+      rust.indexOf("fn take_opened_pdf"),
+    );
+    assert.match(handler, /dropped_pdf_paths\(paths\)/);
+    assert.match(handler, /enqueue_pdf_args\(/);
+    assert.match(handler, /focus_main\(app\)/);
+    assert.match(handler, /emit\("quill-open-pdf"/);
+    assert.match(rust, /WindowEvent::DragDrop\(tauri::DragDropEvent::Drop/);
+    assert.equal(rust.includes("on_webview_event"), false);
+    const run = rust.slice(rust.indexOf("pub fn run()"));
+    assert.ok(run.indexOf("on_window_event") > 0);
     const desktop = read("src/lib/desktop.ts");
-    assert.match(desktop, /onDragDropEvent/);
-    assert.match(desktop, /invoke<boolean>\("queue_pdf_paths", \{ paths: \[\.\.\.paths\] \}\)/);
+    assert.equal(desktop.includes("queue_pdf_paths"), false);
+    assert.equal(desktop.includes("queueDroppedPdfs"), false);
+    const opened = desktop.slice(desktop.indexOf("export async function listenForOpenedPdfs"));
+    const listenAt = opened.indexOf('listen("quill-open-pdf"');
+    const pullAt = opened.indexOf("await pull()");
+    assert.ok(listenAt > 0 && pullAt > listenAt);
+    const hoverStart = desktop.indexOf("export async function listenForFileDropHover");
+    const hover = desktop.slice(hoverStart, desktop.indexOf("type RawField", hoverStart));
+    assert.match(hover, /onDragDropEvent/);
+    assert.equal(hover.includes("paths"), false);
     const workspace = read("src/components/quire/workspace.tsx");
-    assert.match(workspace, /listenForFileDrops/);
-    assert.match(workspace, /queueDroppedPdfs\(paths\)/);
+    assert.match(workspace, /listenForFileDropHover\(setDragging\)/);
+    assert.equal(workspace.includes("queueDroppedPdfs"), false);
     assert.equal(workspace.includes("dataTransfer.files[0]"), false);
     assert.equal(read("src/components/quire/reader.tsx").includes("dataTransfer.files[0]"), false);
+    const vite = read("vite.config.ts");
+    assert.match(vite, /@tauri-apps\/api\/webview/);
   });
 
   it("binds the dev server to loopback", () => {

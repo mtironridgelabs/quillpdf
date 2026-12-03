@@ -37,7 +37,7 @@ export default defineConfig(({ command, isPreview }) => ({
   resolve: {
     tsconfigPaths: true,
     // The browser build does not ship the Windows shell. Stub every
-    // @tauri-apps import the editor has, including @tauri-apps/api/window.
+    // @tauri-apps import the editor has, including window and webview.
     // Desktop builds (QUILL_DESKTOP=1) use the real packages.
     ...(desktopBuild
       ? {}
@@ -48,6 +48,7 @@ export default defineConfig(({ command, isPreview }) => ({
             { find: "@tauri-apps/api/core", replacement: desktopTauriStub },
             { find: "@tauri-apps/api/event", replacement: desktopTauriStub },
             { find: "@tauri-apps/api/window", replacement: desktopTauriStub },
+            { find: "@tauri-apps/api/webview", replacement: desktopTauriStub },
           ],
         }),
   },
