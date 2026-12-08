@@ -545,6 +545,53 @@
   margin-top: 16px;
 }
 
+.q-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.q-option {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-paper);
+  cursor: pointer;
+}
+
+.q-option:has(input:checked) {
+  border-color: var(--color-ink);
+}
+
+.q-option input {
+  margin-top: 3px;
+  flex: none;
+}
+
+.q-option span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.9375rem;
+}
+
+.q-option small {
+  color: var(--color-slate);
+  font-size: 0.8125rem;
+}
+
+.q-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 0.9375rem;
+}
+
 .q-licenses {
   width: min(52rem, calc(100vw - 32px));
   max-height: min(44rem, calc(100dvh - 32px));

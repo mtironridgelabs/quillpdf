@@ -1,3 +1,4 @@
+mod image_pdf;
 mod pdfium_fill;
 
 use std::fs::{self, OpenOptions};
@@ -17,9 +18,62 @@ const OPEN_ORIGINAL: &str =
     "Quill won't overwrite the PDF you have open. Choose a different name for the copy.";
 
 /// PDFs the shell was asked to open, in order, and the originals the page has open.
+/// Image drops stay here until the page asks for a PDF. The page never sends the paths.
 struct LaunchQueue {
     pending: Mutex<Vec<PathBuf>>,
     open: Mutex<OpenDocument>,
+    images: Mutex<ImageDrops>,
+}
+
+const MAX_IMAGE_BATCHES: usize = 8;
+
+struct ImageDrops {
+    next_id: u64,
+    batches: Vec<ImageBatch>,
+}
+
+struct ImageBatch {
+    id: u64,
+    state: ImageBatchState,
+}
+
+enum ImageBatchState {
+    /// Paths the shell accepted. The bytes are read in `claim_image_drop`.
+    Paths(Vec<QueuedImage>),
+    /// Bytes that already passed the type check.
+    Ready(Vec<image_pdf::ImageFile>),
+}
+
+#[derive(Clone)]
+struct QueuedImage {
+    path: PathBuf,
+    kind: image_pdf::ImageKind,
+    name: String,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageDropNotice {
+    id: u64,
+    x: f64,
+    y: f64,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageClaim {
+    count: usize,
+    skipped: usize,
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ComposeImages {
+    id: u64,
+    mode: String,
+    page_width: Option<f64>,
+    page_height: Option<f64>,
 }
 
 /// Open originals. A generation so a late note cannot overwrite a newer one.
@@ -109,6 +163,14 @@ fn dropped_pdf_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
     accepted
 }
 
+/// Queue files the operating system dropped on the window. PDFs open as before.
+/// JPG and PNG stay in the shell until the page asks for a page size. The page
+/// never chooses these paths.
+fn open_dropped_files(app: &AppHandle, paths: &[PathBuf], x: f64, y: f64) {
+    open_dropped_pdfs(app, paths);
+    queue_dropped_images(app, paths, x, y);
+}
+
 /// Queue PDFs the operating system dropped on the window. The page never
 /// chooses these paths. Reading still happens in `take_opened_pdf`.
 fn open_dropped_pdfs(app: &AppHandle, paths: &[PathBuf]) {
@@ -130,6 +192,172 @@ fn open_dropped_pdfs(app: &AppHandle, paths: &[PathBuf]) {
         let _ = app.emit("quill-open-pdf", ());
     }
     focus_main(app);
+}
+
+fn queue_dropped_images(app: &AppHandle, paths: &[PathBuf], x: f64, y: f64) {
+    let accepted = image_pdf::accepted_image_paths(paths);
+    if accepted.is_empty() {
+        return;
+    }
+    let queued: Vec<QueuedImage> = accepted
+        .into_iter()
+        .filter_map(|path| {
+            let kind = image_pdf::image_kind(&path)?;
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or(if kind == image_pdf::ImageKind::Png {
+                    "image.png"
+                } else {
+                    "image.jpg"
+                })
+                .to_string();
+            Some(QueuedImage { path, kind, name })
+        })
+        .collect();
+    if queued.is_empty() {
+        return;
+    }
+    let Some(queue) = app.try_state::<LaunchQueue>() else {
+        return;
+    };
+    let id = {
+        let Ok(mut images) = queue.images.lock() else {
+            return;
+        };
+        if images.batches.len() >= MAX_IMAGE_BATCHES {
+            images.batches.remove(0);
+        }
+        let id = images.next_id;
+        images.next_id = images.next_id.saturating_add(1);
+        images.batches.push(ImageBatch {
+            id,
+            state: ImageBatchState::Paths(queued),
+        });
+        id
+    };
+    let _ = app.emit("quill-image-drop", ImageDropNotice { id, x, y });
+    focus_main(app);
+}
+
+/// Read the dropped images in this command. A file that is not really a JPG or
+/// PNG is skipped. The page then asks for a page size and calls `compose_image_pdf`.
+#[tauri::command(async)]
+fn claim_image_drop(queue: State<LaunchQueue>, id: u64) -> Result<ImageClaim, String> {
+    let queued = {
+        let mut images = queue
+            .images
+            .lock()
+            .map_err(|_| "Quill couldn't read those images.".to_string())?;
+        let batch = images
+            .batches
+            .iter_mut()
+            .find(|batch| batch.id == id)
+            .ok_or_else(|| "That image drop is no longer available.".to_string())?;
+        match &batch.state {
+            ImageBatchState::Ready(files) => {
+                return Ok(ImageClaim {
+                    count: files.len(),
+                    skipped: 0,
+                    message: String::new(),
+                });
+            }
+            ImageBatchState::Paths(paths) => paths.clone(),
+        }
+    };
+    let mut ready = Vec::new();
+    let mut skipped = 0usize;
+    let mut message = String::new();
+    for image in queued {
+        match load_queued_image(&image) {
+            Ok(file) => ready.push(file),
+            Err(err) => {
+                skipped += 1;
+                if message.is_empty() {
+                    message = err;
+                }
+            }
+        }
+    }
+    let count = ready.len();
+    {
+        let mut images = queue
+            .images
+            .lock()
+            .map_err(|_| "Quill couldn't read those images.".to_string())?;
+        if let Some(batch) = images.batches.iter_mut().find(|batch| batch.id == id) {
+            batch.state = ImageBatchState::Ready(ready);
+        }
+    }
+    Ok(ImageClaim {
+        count,
+        skipped,
+        message,
+    })
+}
+
+fn load_queued_image(image: &QueuedImage) -> Result<image_pdf::ImageFile, String> {
+    let bytes = image_pdf::read_image_file(&image.path)?;
+    image_pdf::inspect_image(image.kind, &bytes)
+        .map_err(|_| format!("Quill couldn't read {}.", image.name))?;
+    if image.kind == image_pdf::ImageKind::Png {
+        // A PNG has to decode. The pixels are built again when the PDF is made.
+        image_pdf::decode_png(&bytes)
+            .map_err(|_| format!("Quill couldn't read {}.", image.name))?;
+    }
+    Ok(image_pdf::ImageFile {
+        name: image.name.clone(),
+        kind: image.kind,
+        bytes,
+    })
+}
+
+/// Build one PDF page per claimed image. The batch is dropped either way.
+#[tauri::command(async)]
+fn compose_image_pdf(
+    app: AppHandle,
+    queue: State<LaunchQueue>,
+    request: ComposeImages,
+) -> Result<tauri::ipc::Response, String> {
+    let files = take_ready_images(&queue, request.id)?;
+    let mode = image_pdf::page_size_mode(&request.mode, request.page_width, request.page_height)?;
+    let library = pdfium_library(&app)?;
+    let pdf = image_pdf::images_to_pdf(&library, &files, &mode)?;
+    if pdf.len() > MAX_PDF_BYTES {
+        return Err(image_pdf::image_too_big_message());
+    }
+    Ok(tauri::ipc::Response::new(pdf))
+}
+
+fn take_ready_images(
+    queue: &State<LaunchQueue>,
+    id: u64,
+) -> Result<Vec<image_pdf::ImageFile>, String> {
+    let mut images = queue
+        .images
+        .lock()
+        .map_err(|_| "Quill couldn't read those images.".to_string())?;
+    let index = images
+        .batches
+        .iter()
+        .position(|batch| batch.id == id)
+        .ok_or_else(|| "That image drop is no longer available.".to_string())?;
+    let batch = images.batches.remove(index);
+    match batch.state {
+        ImageBatchState::Ready(files) if !files.is_empty() => Ok(files),
+        ImageBatchState::Paths(_) => Err("Quill hasn't read those images yet.".into()),
+        _ => Err("Quill couldn't read those images.".into()),
+    }
+}
+
+#[tauri::command]
+fn discard_image_drop(queue: State<LaunchQueue>, id: u64) -> Result<(), String> {
+    let mut images = queue
+        .images
+        .lock()
+        .map_err(|_| "Quill couldn't read those images.".to_string())?;
+    images.batches.retain(|batch| batch.id != id);
+    Ok(())
 }
 
 /// Take the next PDF from Explorer and read it in this command.
@@ -996,14 +1224,21 @@ pub fn run() {
                 live: Vec::new(),
                 saves: 0,
             }),
+            images: Mutex::new(ImageDrops {
+                next_id: 1,
+                batches: Vec::new(),
+            }),
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .on_window_event(|window, event| {
             // A drop on the window content is delivered here, not as a webview event.
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                open_dropped_pdfs(window.app_handle(), paths);
+            // The page uses the position only. It does not choose the paths.
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) =
+                event
+            {
+                open_dropped_files(window.app_handle(), paths, position.x, position.y);
             }
         })
         .setup(|app| {
@@ -1016,7 +1251,10 @@ pub fn run() {
             save_pdf_copy,
             fill_locked_form,
             release_locked_form,
-            open_default_apps
+            open_default_apps,
+            claim_image_drop,
+            compose_image_pdf,
+            discard_image_drop
         ])
         .run(tauri::generate_context!())
         .expect("error while running Quill");
@@ -1027,10 +1265,9 @@ mod tests {
     use super::{
         commit_pdf_copies, commit_pdf_copy, dropped_pdf_paths, enqueue_pdf_args,
         is_network_or_device_path, is_reserved_windows_name, local_pdf_destination, pack_prefixed,
-        pack_prefixed_capped,
-        pdf_from_arg, read_bounded, read_capped_pdf, read_pdf_bounded, reject_pdf_len,
-        release_save, remember_open, require_pdf_bytes, split_prefixed, suggested_pdf_name,
-        write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
+        pack_prefixed_capped, pdf_from_arg, read_bounded, read_capped_pdf, read_pdf_bounded,
+        reject_pdf_len, release_save, remember_open, require_pdf_bytes, split_prefixed,
+        suggested_pdf_name, write_pdf_replacing, OpenDocument, MAX_PDF_BYTES,
     };
     use std::cell::Cell;
     use std::fs;

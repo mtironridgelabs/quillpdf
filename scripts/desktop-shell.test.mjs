@@ -123,8 +123,14 @@ describe("desktop shell contract", () => {
     assert.match(hover, /onDragDropEvent/);
     assert.equal(hover.includes("paths"), false);
     const workspace = read("src/components/quire/workspace.tsx");
-    assert.match(workspace, /listenForFileDropHover\(setDragging\)/);
+    assert.match(workspace, /listenForFileDropHover\(/);
+    assert.match(workspace, /setDragging\(hovering\)/);
+    assert.match(workspace, /listenForImageDrops\(/);
     assert.equal(workspace.includes("queueDroppedPdfs"), false);
+    assert.equal(workspace.includes("claim_image_drop"), false);
+    assert.match(read("src/lib/desktop.ts"), /claim_image_drop/);
+    assert.match(rust, /fn claim_image_drop/);
+    assert.match(rust, /open_dropped_files\(/);
     assert.equal(workspace.includes("dataTransfer.files[0]"), false);
     assert.equal(read("src/components/quire/reader.tsx").includes("dataTransfer.files[0]"), false);
     const vite = read("vite.config.ts");
