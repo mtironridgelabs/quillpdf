@@ -1,4 +1,5 @@
 mod pdfium_fill;
+mod pdfium_text;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -937,6 +938,23 @@ fn release_locked_form(
     pack_fill_response(&saved.fields, &saved.bytes)
 }
 
+#[derive(serde::Deserialize)]
+struct PageMeta {
+    page: u32,
+}
+
+#[tauri::command]
+fn page_chars(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<pdfium_text::PageChars, String> {
+    let (meta, bytes) = pdf_request(&request)?;
+    let page: PageMeta =
+        serde_json::from_slice(meta).map_err(|_| "Couldn't read that page.".to_string())?;
+    let library = pdfium_library(&app)?;
+    pdfium_text::page_chars(&library, bytes, page.page)
+}
+
 fn pdfium_library(app: &AppHandle) -> Result<PathBuf, String> {
     let file_name = if cfg!(windows) {
         "pdfium.dll"
@@ -1016,6 +1034,7 @@ pub fn run() {
             save_pdf_copy,
             fill_locked_form,
             release_locked_form,
+            page_chars,
             open_default_apps
         ])
         .run(tauri::generate_context!())
