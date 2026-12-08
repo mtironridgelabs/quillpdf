@@ -755,6 +755,57 @@
   cursor: crosshair;
 }
 
+.q-crop-bar {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.q-crop-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.q-crop-all input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+.q-crop {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.q-crop-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1.5px solid var(--color-forest);
+  background: color-mix(in srgb, var(--color-forest) 16%, transparent);
+  box-shadow: 0 0 0 9999px color-mix(in srgb, var(--color-ink) 32%, transparent);
+  cursor: move;
+}
+
+.q-crop-handle {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  background: var(--color-paper);
+  border: 1.5px solid var(--color-forest);
+  border-radius: 2px;
+}
+
 .q-exit:hover {
   color: var(--color-ink);
 }

@@ -224,6 +224,11 @@ function graftFields(doc: PDFDocument, taken: Set<string>, priorRoots: Set<strin
   }
 }
 
+/** Drop form fields whose widgets are no longer on a page. */
+export function pruneOrphanFields(doc: PDFDocument) {
+  retainLiveFields(doc);
+}
+
 function retainLiveFields(doc: PDFDocument) {
   const form = acroForm(doc);
   const fields = form?.lookup(PDFName.of("Fields"));

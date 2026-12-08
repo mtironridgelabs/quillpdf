@@ -43,6 +43,7 @@ describe("page answer map", () => {
     const restored = restoreAnswers(values, before, mapped, after, destinations, 1);
     assert.deepEqual(restored, values);
     assert.deepEqual(restoreNotes(notes, notes, destinations, 1), notes);
+    assert.deepEqual(destinationsFor(2, { kind: "crop" }), [1, 2]);
   });
 
   it("shifts answers and text boxes when pages are inserted ahead of them", () => {
