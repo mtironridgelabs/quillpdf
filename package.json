@@ -15,7 +15,7 @@
     "tauri": "tauri",
     "preview": "node scripts/with-app-env.mjs vite preview",
     "typecheck": "tsc --noEmit",
-    "test": "node --test 'scripts/**/*.test.mjs' && node --experimental-strip-types --test src/lib/byte-prefix.test.ts src/lib/column-select.test.ts src/lib/pdf-bytes.test.ts src/lib/desktop.test.ts src/lib/tabs.test.ts src/lib/stage-view.test.ts src/lib/leave-prompt.test.ts src/lib/pdf-limit.test.ts src/lib/undo-stack.test.ts src/lib/save-plan.test.ts src/lib/pdf-ops.test.ts src/lib/page-answers.test.ts src/lib/page-answers-file.test.ts src/lib/pdf-fill.test.ts src/lib/raster-fill.test.ts src/lib/save-copy.test.ts src/lib/image-drop.test.ts",
+    "test": "node --test 'scripts/**/*.test.mjs' && node --experimental-strip-types --test src/lib/byte-prefix.test.ts src/lib/column-select.test.ts src/lib/pdf-bytes.test.ts src/lib/desktop.test.ts src/lib/tabs.test.ts src/lib/stage-view.test.ts src/lib/leave-prompt.test.ts src/lib/pdf-limit.test.ts src/lib/undo-stack.test.ts src/lib/save-plan.test.ts src/lib/pdf-ops.test.ts src/lib/page-answers.test.ts src/lib/page-answers-file.test.ts src/lib/pdf-fill.test.ts src/lib/raster-fill.test.ts src/lib/save-copy.test.ts src/lib/image-drop.test.ts src/lib/crop-box.test.ts src/lib/pdf-crop.test.ts",
     "lint": "eslint .",
     "format": "prettier --write ."
   },

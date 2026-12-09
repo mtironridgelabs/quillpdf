@@ -18,6 +18,7 @@ export type PageDestinations = ReadonlyArray<number | null>;
 
 export type PageChange =
   | { kind: "rotate" }
+  | { kind: "crop" }
   | { kind: "remove"; indices: readonly number[] }
   | { kind: "move"; indices: readonly number[]; dest: number }
   | { kind: "insert"; beforeIndex: number; count: number };
@@ -39,6 +40,7 @@ const RECT_SLOP = 2;
 export function destinationsFor(count: number, change: PageChange): Array<number | null> {
   switch (change.kind) {
     case "rotate":
+    case "crop":
       return Array.from({ length: count }, (_, index) => index + 1);
     case "remove":
       return removeDestinations(count, change.indices);

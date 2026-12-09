@@ -3,6 +3,7 @@ import type { PDFDocumentProxy } from "pdfjs-dist";
 import {
   ChevronLeft,
   ChevronRight,
+  Crop as CropIcon,
   Download,
   FileOutput,
   FolderOpen,
@@ -38,6 +39,8 @@ import {
   removePages,
   rotatePages,
 } from "@/lib/pdf-ops";
+import { cropPages } from "@/lib/pdf-crop";
+import { cropKeyAction, keepCropNote, type CropBox } from "@/lib/crop-box";
 import { pageMove } from "@/lib/page-move";
 import { NOTE_HEIGHT, NOTE_SIZE, NOTE_WIDTH, type StampNote } from "@/lib/pdf-fill";
 import {
@@ -106,6 +109,7 @@ type PageSnapshot = {
   destinations: PageDestinations;
   dirty: boolean;
   rotation: number;
+  sidelined: HeldNote[];
 };
 
 export type LeaveResult = "kept" | "discarded" | "saved" | "partial" | "busy";
@@ -290,6 +294,15 @@ export function Reader({
   const [answerDrop, setAnswerDrop] = useState<AnswerDrop | null>(null);
   const [licensesOpen, setLicensesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cropping, setCropping] = useState(false);
+  const [cropAll, setCropAll] = useState(false);
+  const [cropBox, setCropBox] = useState<CropBox | null>(null);
+  const croppingRef = useRef(false);
+  const cropAllRef = useRef(false);
+  const cropBoxRef = useRef<CropBox | null>(null);
+  croppingRef.current = cropping;
+  cropAllRef.current = cropAll;
+  cropBoxRef.current = cropBox;
 
   pageRef.current = page;
   presentingRef.current = presenting;
@@ -407,6 +420,8 @@ export function Reader({
         setRotation(0);
         setDirty(unsaved);
         setPresenting(false);
+        setCropping(false);
+        setCropBox(null);
         const shown = await show(name, bytes, 1);
         if (shown && session === sessionRef.current) {
           try {
@@ -473,6 +488,7 @@ export function Reader({
       atPage: number | undefined,
       change: PageChange,
       rotationDelta = 0,
+      adjustNotes?: (notes: HeldNote[]) => HeldNote[],
     ) => {
       const bytes = bytesRef.current;
       const pdf = pdfRef.current;
@@ -494,6 +510,10 @@ export function Reader({
         const next = await run(bytes);
         if (session !== sessionRef.current) return false;
         rejectOversizedPdf(next.byteLength);
+        const shownNotes = adjustNotes
+          ? adjustNotes(remapNotes(notes, destinations))
+          : remapNotes(notes, destinations);
+        const shownIds = new Set(shownNotes.map((note) => note.id));
         const snapshot = {
           bytes,
           values,
@@ -502,10 +522,11 @@ export function Reader({
           destinations,
           dirty: dirtyBefore,
           rotation: rotationRef.current,
+          sidelined: notes.filter((note) => !shownIds.has(note.id)),
         };
         const shown = await show(nameRef.current, next, atPage ?? pageRef.current, {
           values,
-          notes: remapNotes(notes, destinations),
+          notes: shownNotes,
           remap: { anchors, destinations },
         });
         if (session !== sessionRef.current || !shown) return false;
@@ -588,6 +609,10 @@ export function Reader({
         currentCount,
       );
       const notes = restoreNotes(notesRef.current, entry.notes, entry.destinations, currentCount);
+      const have = new Set(notes.map((note) => note.id));
+      for (const note of entry.sidelined) {
+        if (!have.has(note.id)) notes.push(note);
+      }
       if (session !== sessionRef.current) return;
       const shown = await show(nameRef.current, entry.bytes, pageRef.current, { values, notes });
       if (session !== sessionRef.current || !shown) return;
@@ -837,6 +862,8 @@ export function Reader({
   }, []);
 
   const enterPresent = useCallback(() => {
+    setCropping(false);
+    setCropBox(null);
     setPresenting(true);
     setScrollRequest((value) => value + 1);
   }, []);
@@ -847,6 +874,8 @@ export function Reader({
   }, []);
 
   const enterFill = useCallback(() => {
+    setCropping(false);
+    setCropBox(null);
     if (presentingRef.current) setPresenting(false);
     fillView.current = { mode, zoom };
     setMode("fit-page");
@@ -1268,12 +1297,74 @@ export function Reader({
     return () => window.removeEventListener("beforeunload", onBefore);
   }, [dirty, hosted]);
 
+  const cancelCrop = useCallback(() => {
+    setCropping(false);
+    setCropBox(null);
+  }, []);
+
+  const applyCrop = useCallback(async () => {
+    const box = cropBoxRef.current;
+    const pdf = pdfRef.current;
+    if (!pdf || busyRef.current) return;
+    if (!box) {
+      toast("Drag a box on the page first.");
+      return;
+    }
+    if (lockedRef.current) {
+      setPageLock(true);
+      return;
+    }
+    if (box.width < 4 || box.height < 4) {
+      toast("Drag a larger box.");
+      return;
+    }
+    const indices = cropAllRef.current
+      ? Array.from({ length: pdf.numPages }, (_, index) => index)
+      : [pageRef.current - 1];
+    let skipped: number[] = [];
+    const ok = await edit(
+      async (bytes) => {
+        const result = await cropPages(bytes, indices, box);
+        skipped = result.skipped;
+        return result.bytes;
+      },
+      undefined,
+      { kind: "crop" },
+      0,
+      (notes) => notes.filter((note) => keepCropNote(note, box, indices, skipped)),
+    );
+    if (!ok) return;
+    setCropping(false);
+    setCropBox(null);
+    if (skipped.length === 0) return;
+    const label = pageListLabel(skipped);
+    const one = skipped.length === 1;
+    toast(
+      `Skipped ${one ? "page" : "pages"} ${label}. ${one ? "It is" : "They are"} smaller than the crop box.`,
+    );
+  }, [edit]);
+
   useEffect(() => {
     if (hosted && !active) return;
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       const typing = Boolean(target?.closest("input, textarea, select, [contenteditable='true']"));
       const meta = event.metaKey || event.ctrlKey;
+      const cropAction = cropKeyAction({
+        key: event.key,
+        typing: typing && (target as HTMLInputElement | null)?.type !== "checkbox",
+        cropping: croppingRef.current,
+      });
+      if (cropAction && !dialogRef.current && !fillingRef.current && !presentingRef.current) {
+        // Alt+drag is a column select. Escape ends that drag and leaves crop mode on.
+        if (cropAction === "cancel" && document.querySelector(".q-stage[data-column-drag='true']")) {
+          return;
+        }
+        event.preventDefault();
+        if (cropAction === "cancel") cancelCrop();
+        else void applyCrop();
+        return;
+      }
       if (event.key === "Escape" && fillingRef.current) {
         event.preventDefault();
         if (typing) {
@@ -1353,6 +1444,8 @@ export function Reader({
     leavePresent,
     mode,
     numPages,
+    applyCrop,
+    cancelCrop,
     printCurrent,
     saveCopy,
     undo,
@@ -1632,6 +1725,34 @@ export function Reader({
                   >
                     <Undo2 {...icon} />
                   </button>
+                  <button
+                    type="button"
+                    className="q-btn"
+                    data-on={cropping || undefined}
+                    aria-pressed={cropping}
+                    disabled={busy}
+                    title={
+                      locked
+                        ? desktopShell
+                          ? LOCKED_PAGES
+                          : LOCKED_PAGES_BROWSER
+                        : "Crop. Drag a box on the page, then apply."
+                    }
+                    onClick={() => {
+                      if (locked) {
+                        setPageLock(true);
+                        return;
+                      }
+                      setCropping((value) => {
+                        if (value) setCropBox(null);
+                        else setColumnSelect(false);
+                        return !value;
+                      });
+                    }}
+                  >
+                    <CropIcon {...icon} />
+                    Crop
+                  </button>
                 </span>
                 <span className="q-group">
                   <button
@@ -1678,7 +1799,15 @@ export function Reader({
                 </span>
                 <ColumnSelectButton
                   pressed={columnSelect}
-                  onToggle={() => setColumnSelect((value) => !value)}
+                  onToggle={() =>
+                    setColumnSelect((value) => {
+                      if (!value) {
+                        setCropping(false);
+                        setCropBox(null);
+                      }
+                      return !value;
+                    })
+                  }
                 />
                 <span className="q-group">
                   <span className="q-page-field">
@@ -1768,6 +1897,29 @@ export function Reader({
               </>
             ) : null}
           </div>
+          {cropping ? (
+            <div className="q-crop-bar">
+              <label className="q-crop-all">
+                <input
+                  type="checkbox"
+                  checked={cropAll}
+                  onChange={(event) => setCropAll(event.target.checked)}
+                />
+                Apply to all pages
+              </label>
+              <button
+                type="button"
+                className="q-btn primary"
+                disabled={busy}
+                onClick={() => void applyCrop()}
+              >
+                Apply
+              </button>
+              <button type="button" className="q-btn" onClick={cancelCrop}>
+                Cancel
+              </button>
+            </div>
+          ) : null}
           {locked ? (
             <p className="q-form-note">
               {desktopShell
@@ -1876,6 +2028,7 @@ export function Reader({
                   }
                 : null
             }
+            crop={cropping ? { box: cropBox, onBox: setCropBox } : null}
             column={
               presenting || filling
                 ? null

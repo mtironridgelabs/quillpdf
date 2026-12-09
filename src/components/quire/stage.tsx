@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
 import { ColumnSelectLayer, type ColumnDrag } from "@/components/quire/column-select";
+import { CropLayer } from "@/components/quire/crop-layer";
 import { PagePaint } from "@/components/quire/paint";
 import { FillLayer, type PageNote } from "@/components/quire/fill-layer";
+import type { CropBox } from "@/lib/crop-box";
 import { nextViewBox, pageAfterSpy, pageScale, rememberScroll } from "@/lib/stage-view";
 
 export type ViewMode = "fit-page" | "fit-width";
@@ -46,6 +48,7 @@ export function Stage({
   scrollBlock = "nearest",
   ink = null,
   fill = null,
+  crop = null,
   column = null,
   onPage,
   onZoom,
@@ -58,6 +61,7 @@ export function Stage({
   scrollBlock?: ScrollLogicalPosition;
   ink?: Ink | null;
   fill?: Fill | null;
+  crop?: { box: CropBox | null; onBox: (box: CropBox | null) => void } | null;
   column?: ColumnDrag | null;
   onPage: (page: number) => void;
   onZoom: (factor: number) => void;
@@ -216,6 +220,15 @@ export function Stage({
                 style={{ width: size.w * scale, height: size.h * scale }}
               >
                 <VisibleSheet pdf={pdf} pageNumber={index + 1} scale={scale} />
+                {crop && index + 1 === page ? (
+                  <CropLayer
+                    pdf={pdf}
+                    pageNumber={index + 1}
+                    scale={scale}
+                    box={crop.box}
+                    onBox={crop.onBox}
+                  />
+                ) : null}
                 {fill ? (
                   <FillLayer
                     pdf={pdf}
