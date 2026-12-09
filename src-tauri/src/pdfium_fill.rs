@@ -149,6 +149,8 @@ pub fn release_locked_form(
     })
 }
 
+/// Load PDFium once and run `run` while that lock is held.
+/// PDFium is not re-entrant between calls.
 pub(crate) fn with_pdfium<T>(
     library: &Path,
     run: impl FnOnce(&Pdfium) -> Result<T, String>,
@@ -161,7 +163,6 @@ pub(crate) fn with_pdfium<T>(
         *slot = Some(Pdfium::new(bindings));
     }
     let pdfium = slot.as_ref().expect("pdfium");
-    // The lock is held for the whole call. PDFium is not re-entrant between calls.
     run(pdfium)
 }
 

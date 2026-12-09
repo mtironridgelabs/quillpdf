@@ -2,21 +2,37 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FolderOpen } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import * as Dialog from "@radix-ui/react-dialog";
+import { ImagePageDialog } from "@/components/quire/image-page-dialog";
 import { LicensesDialog } from "@/components/quire/licenses-dialog";
 import { Reader, type ReaderHandle } from "@/components/quire/reader";
+import { SettingsDialog } from "@/components/quire/settings-dialog";
 import { TabBar } from "@/components/quire/tab-bar";
 import { appUrl } from "@/lib/app-url";
 import {
   checkAndInstallUpdate,
+  claimImageDrop,
+  composeImagePdf,
   desktopShell,
   destroyWindow,
+  discardImageDrop,
   dismissDefaultAppsPrompt,
   listenForFileDropHover,
+  listenForImageDrops,
   listenForOpenedPdfs,
   noteOpenPdf,
   openDefaultApps,
   shouldPromptForDefaultApps,
+  type ImageDropNotice,
 } from "@/lib/desktop";
+import {
+  choiceForDrop,
+  dropClientPoint,
+  measureImageDrop,
+  type ImagePageChoice,
+  untitledPdfName,
+} from "@/lib/image-drop";
+import { readImagePageChoice, writeImagePageChoice } from "@/lib/image-page-pref";
+import { LOCKED_PAGES } from "@/lib/save-plan";
 import { invokeMessage } from "@/lib/invoke-message";
 import { MAX_PDF_BYTES, PDF_TOO_LARGE, readCappedPdfFile } from "@/lib/pdf-limit";
 import {
@@ -38,7 +54,12 @@ import {
   tabShortcut,
 } from "@/lib/tabs";
 
-type LaunchFile = { name: string; bytes: Uint8Array; sourcePath: string | null };
+type LaunchFile = {
+  name: string;
+  bytes: Uint8Array;
+  sourcePath: string | null;
+  unsaved?: boolean;
+};
 
 const icon = { size: 18, strokeWidth: 1.75 } as const;
 
@@ -61,8 +82,17 @@ export function Workspace() {
   const [dragging, setDragging] = useState(false);
   const [askDefaultApps, setAskDefaultApps] = useState(false);
   const [licensesOpen, setLicensesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [imagePrompt, setImagePrompt] = useState<{ inserting: boolean } | null>(null);
+  const [imageInsertAt, setImageInsertAt] = useState<number | null>(null);
+  const imageQueue = useRef<ImageDropNotice[]>([]);
+  const imageBusy = useRef(false);
+  const askImageRef = useRef<((choice: ImagePageChoice | null, remember: boolean) => void) | null>(
+    null,
+  );
   const workspaceModal = useRef(false);
-  workspaceModal.current = askDefaultApps || licensesOpen;
+  workspaceModal.current =
+    askDefaultApps || licensesOpen || settingsOpen || imagePrompt != null;
   const [updating, setUpdating] = useState(false);
   const heldOpens = useRef<LaunchFile[]>([]);
   const protectChain = useRef(Promise.resolve());
@@ -77,20 +107,25 @@ export function Workspace() {
     return task;
   }, []);
 
-  const commitOpen = useCallback((name: string, bytes: Uint8Array, sourcePath: string | null) => {
-    const id = crypto.randomUUID();
-    setSession((current) => {
-      const result = openFile(current, { name, sourcePath }, id);
-      if (result.action === "open") launches.current.set(result.tabId, { name, bytes, sourcePath });
-      return result.session;
-    });
-  }, []);
+  const commitOpen = useCallback(
+    (name: string, bytes: Uint8Array, sourcePath: string | null, unsaved = false) => {
+      const id = crypto.randomUUID();
+      setSession((current) => {
+        const result = openFile(current, { name, sourcePath, unsaved }, id);
+        if (result.action === "open") {
+          launches.current.set(result.tabId, { name, bytes, sourcePath, unsaved });
+        }
+        return result.session;
+      });
+    },
+    [],
+  );
 
   const flushHeld = useCallback(() => {
     const active = handles.current.get(sessionRef.current.activeId ?? "");
     const blocked = holdIncomingOpen({
-      busy: Boolean(active?.isBusy()),
-      dialog: dialogRef.current,
+      busy: Boolean(active?.isBusy()) || imageBusy.current,
+      dialog: dialogRef.current || workspaceModal.current,
       closing: closingWindow.current,
     });
     const drained = drainHeldOpens(sessionRef.current, heldOpens.current, blocked, () =>
@@ -107,20 +142,20 @@ export function Workspace() {
   flushHeldRef.current = flushHeld;
 
   const ingest = useCallback(
-    (name: string, bytes: Uint8Array, sourcePath: string | null) => {
+    (name: string, bytes: Uint8Array, sourcePath: string | null, unsaved = false) => {
       const active = handles.current.get(sessionRef.current.activeId ?? "");
       if (
         holdIncomingOpen({
-          busy: Boolean(active?.isBusy()),
-          dialog: dialogRef.current,
+          busy: Boolean(active?.isBusy()) || imageBusy.current,
+          dialog: dialogRef.current || workspaceModal.current,
           closing: closingWindow.current,
         })
       ) {
-        heldOpens.current.push({ name, bytes, sourcePath });
+        heldOpens.current.push({ name, bytes, sourcePath, unsaved });
         toast("Quill will open that PDF when this one finishes.");
         return;
       }
-      commitOpen(name, bytes, sourcePath);
+      commitOpen(name, bytes, sourcePath, unsaved);
     },
     [commitOpen],
   );
@@ -140,6 +175,143 @@ export function Workspace() {
     },
     [ingest],
   );
+
+  const askImagePage = useCallback((inserting: boolean) => {
+    const remembered = choiceForDrop(readImagePageChoice(), inserting);
+    if (remembered) return Promise.resolve({ choice: remembered, remember: false });
+    return new Promise<{ choice: ImagePageChoice | null; remember: boolean }>((resolve) => {
+      askImageRef.current = (choice, remember) => resolve({ choice, remember });
+      setImagePrompt({ inserting });
+    });
+  }, []);
+
+  const openMadePdf = useCallback(
+    (bytes: Uint8Array) => {
+      const name = untitledPdfName(sessionRef.current.tabs.map((tab) => tab.name));
+      const active = handles.current.get(sessionRef.current.activeId ?? "");
+      if (
+        holdIncomingOpen({
+          busy: Boolean(active?.isBusy()),
+          dialog: dialogRef.current,
+          closing: closingWindow.current,
+        })
+      ) {
+        heldOpens.current.push({ name, bytes, sourcePath: null, unsaved: true });
+        toast("Quill will open that PDF when this one finishes.");
+        return;
+      }
+      commitOpen(name, bytes, null, true);
+    },
+    [commitOpen],
+  );
+
+  const runImageDrop = useCallback(
+    async (notice: ImageDropNotice) => {
+      let claimed;
+      try {
+        claimed = await claimImageDrop(notice.id);
+      } catch (error) {
+        toast.error(invokeMessage(error, "Quill couldn't read those images."));
+        await discardImageDrop(notice.id);
+        return;
+      }
+      if (claimed.count < 1) {
+        toast.error(claimed.message || "Quill couldn't read those images.");
+        await discardImageDrop(notice.id);
+        return;
+      }
+      if (claimed.skipped > 0) {
+        const count = claimed.skipped;
+        toast(
+          claimed.message ||
+            `Quill skipped ${count} ${count === 1 ? "image" : "images"} it couldn't read.`,
+        );
+      }
+      const point = dropClientPoint(
+        { x: notice.x, y: notice.y },
+        window.devicePixelRatio || 1,
+      );
+      const target = point ? measureImageDrop(point, document) : { kind: "create" as const };
+      const tabId = sessionRef.current.activeId;
+      const handle = tabId ? handles.current.get(tabId) : undefined;
+      const inserting = target.kind === "insert" && Boolean(handle?.hasDocument());
+      if (inserting && handle?.isLocked()) {
+        toast.error(LOCKED_PAGES);
+        await discardImageDrop(notice.id);
+        return;
+      }
+      const asked = await askImagePage(inserting);
+      if (!asked.choice) {
+        await discardImageDrop(notice.id);
+        return;
+      }
+      if (asked.remember) writeImagePageChoice(asked.choice);
+      let pageWidth: number | undefined;
+      let pageHeight: number | undefined;
+      if (asked.choice === "match") {
+        const current = tabId ? handles.current.get(tabId) : undefined;
+        const box =
+          current && target.kind === "insert" ? await current.pageBox(target.index) : null;
+        if (!box) {
+          toast.error("Quill couldn't read the page size.");
+          await discardImageDrop(notice.id);
+          return;
+        }
+        pageWidth = box.width;
+        pageHeight = box.height;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = await composeImagePdf({
+          id: notice.id,
+          mode: asked.choice,
+          pageWidth,
+          pageHeight,
+        });
+      } catch (error) {
+        toast.error(invokeMessage(error, "Quill couldn't make a PDF from those images."));
+        return;
+      }
+      if (inserting && target.kind === "insert") {
+        const current = tabId ? handles.current.get(tabId) : undefined;
+        if (!current?.hasDocument()) {
+          openMadePdf(bytes);
+          return;
+        }
+        const ok = await current.insertPdfPages(bytes, target.index, claimed.count);
+        if (ok) {
+          toast.success(`Inserted ${claimed.count} ${claimed.count === 1 ? "page" : "pages"}.`);
+        }
+        return;
+      }
+      openMadePdf(bytes);
+    },
+    [askImagePage, openMadePdf],
+  );
+
+  const flushImages = useCallback(() => {
+    if (imageBusy.current) return;
+    const active = handles.current.get(sessionRef.current.activeId ?? "");
+    if (
+      holdIncomingOpen({
+        busy: Boolean(active?.isBusy()),
+        dialog: dialogRef.current || workspaceModal.current,
+        closing: closingWindow.current,
+      })
+    ) {
+      return;
+    }
+    const next = imageQueue.current.shift();
+    if (!next) return;
+    imageBusy.current = true;
+    void runImageDrop(next).finally(() => {
+      imageBusy.current = false;
+      flushImagesRef.current();
+      flushHeldRef.current();
+    });
+  }, [runImageDrop]);
+  const flushImagesRef = useRef(flushImages);
+  flushImagesRef.current = flushImages;
 
   const closeTab = useCallback((id: string) => {
     const activeHandle = handles.current.get(sessionRef.current.activeId ?? "");
@@ -180,14 +352,20 @@ export function Workspace() {
         setDialogOpen(dialog);
       }
     }
-    if (removed) flushHeld();
+    if (removed) {
+      flushHeld();
+      flushImagesRef.current();
+    }
   }, [tabCount, flushHeld]);
 
   const prevDialog = useRef(dialogOpen);
   useEffect(() => {
     const wasOpen = prevDialog.current;
     prevDialog.current = dialogOpen;
-    if (wasOpen && !dialogOpen) flushHeld();
+    if (wasOpen && !dialogOpen) {
+      flushHeld();
+      flushImagesRef.current();
+    }
   }, [dialogOpen, flushHeld]);
 
   const pathKey = openPaths(session).join("\n");
@@ -202,6 +380,12 @@ export function Workspace() {
   useEffect(() => {
     if (shouldPromptForDefaultApps()) setAskDefaultApps(true);
   }, []);
+
+  useEffect(() => {
+    if (imagePrompt || settingsOpen || licensesOpen || askDefaultApps) return;
+    flushImagesRef.current();
+    flushHeld();
+  }, [imagePrompt, settingsOpen, licensesOpen, askDefaultApps, flushHeld]);
 
   useEffect(() => {
     if (!desktopShell) return;
@@ -236,13 +420,42 @@ export function Workspace() {
     if (!desktopShell) return;
     let stop = () => {};
     let cancelled = false;
-    void listenForFileDropHover(setDragging)
+    void listenForFileDropHover((hovering, point) => {
+      setDragging(hovering);
+      if (!hovering || !point) {
+        setImageInsertAt(null);
+        return;
+      }
+      const target = measureImageDrop(point, document);
+      setImageInsertAt(target.kind === "insert" ? target.index : null);
+    })
       .then((unlisten) => {
         if (cancelled) unlisten();
         else stop = unlisten;
       })
       .catch((error) => {
         toast.error(invokeMessage(error, "Couldn't open that PDF."));
+      });
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!desktopShell) return;
+    let stop = () => {};
+    let cancelled = false;
+    void listenForImageDrops((drop) => {
+      imageQueue.current.push(drop);
+      flushImagesRef.current();
+    })
+      .then((unlisten) => {
+        if (cancelled) unlisten();
+        else stop = unlisten;
+      })
+      .catch((error) => {
+        toast.error(invokeMessage(error, "Quill couldn't read those images."));
       });
     return () => {
       cancelled = true;
@@ -431,6 +644,9 @@ export function Workspace() {
                 <button type="button" className="q-btn" onClick={() => setLicensesOpen(true)}>
                   Licenses
                 </button>
+                <button type="button" className="q-btn" onClick={() => setSettingsOpen(true)}>
+                  Settings
+                </button>
               </div>
             </header>
             <main className="q-welcome">
@@ -456,8 +672,12 @@ export function Workspace() {
               launch={launches.current.get(tab.id) ?? null}
               onOpenFile={ingest}
               onDragEnd={() => setDragging(false)}
+              imageInsertAt={tab.id === session.activeId ? imageInsertAt : null}
               onBusy={(isBusy) => {
-                if (sessionRef.current.activeId === tab.id && !isBusy) flushHeld();
+                if (sessionRef.current.activeId === tab.id && !isBusy) {
+                  flushHeld();
+                  flushImagesRef.current();
+                }
               }}
               onDirty={(dirty) => setSession((current) => markDirty(current, tab.id, dirty))}
               onIdentity={async (name, sourcePath) => {
@@ -530,6 +750,23 @@ export function Workspace() {
         </Dialog.Portal>
       </Dialog.Root>
       <LicensesDialog open={licensesOpen} onClose={() => setLicensesOpen(false)} />
+      <SettingsDialog open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <ImagePageDialog
+        open={imagePrompt != null}
+        inserting={imagePrompt?.inserting === true}
+        onCancel={() => {
+          const resolve = askImageRef.current;
+          askImageRef.current = null;
+          setImagePrompt(null);
+          resolve?.(null, false);
+        }}
+        onConfirm={(choice, remember) => {
+          const resolve = askImageRef.current;
+          askImageRef.current = null;
+          setImagePrompt(null);
+          resolve?.(choice, remember);
+        }}
+      />
       <Toaster position="bottom-center" toastOptions={{ className: "q-toast" }} />
     </div>
   );
@@ -540,6 +777,7 @@ function TabPane({
   active,
   launch,
   onOpenFile,
+  imageInsertAt,
   onDragEnd,
   onBusy,
   onDirty,
@@ -554,6 +792,7 @@ function TabPane({
   id: string;
   active: boolean;
   launch: LaunchFile | null;
+  imageInsertAt: number | null;
   onOpenFile: (name: string, bytes: Uint8Array, sourcePath: string | null) => void;
   onDragEnd: () => void;
   onBusy: (busy: boolean) => void;
@@ -581,6 +820,7 @@ function TabPane({
         hosted
         active={active}
         launch={file.current}
+        imageInsertAt={imageInsertAt}
         onOpenFile={onOpenFile}
         onDragEnd={onDragEnd}
         onBusy={onBusy}

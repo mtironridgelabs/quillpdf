@@ -223,6 +223,18 @@ describe("pdf tabs", () => {
     assert.equal(session.tabs.find((tab) => tab.id === "a")?.editor.rotation, 180);
   });
 
+  it("opens an unsaved PDF as a dirty tab with no original path", () => {
+    const opened = openFile(
+      emptySession(),
+      { name: "Untitled.pdf", sourcePath: null, unsaved: true },
+      "new",
+    );
+    assert.equal(opened.action, "open");
+    assert.equal(opened.session.tabs[0]?.dirty, true);
+    assert.equal(opened.session.tabs[0]?.sourcePath, null);
+    assert.equal(closeNeedsConfirm(opened.session, "new"), true);
+  });
+
   it("asks before closing a dirty tab, then drops it and focuses the neighbor", () => {
     let session = emptySession();
     session = openFile(session, { name: "a.pdf", sourcePath: "/a.pdf" }, "a").session;

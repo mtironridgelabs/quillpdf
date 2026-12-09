@@ -7,6 +7,7 @@ export function Sidebar({
   numPages,
   page,
   selected,
+  fileInsertAt = null,
   onSelect,
   onReorder,
 }: {
@@ -14,6 +15,8 @@ export function Sidebar({
   numPages: number;
   page: number;
   selected: number[];
+  /** Page index where dropped images would be inserted. Null hides the line. */
+  fileInsertAt?: number | null;
   onSelect: (index: number, event: React.MouseEvent) => void;
   onReorder: (moving: number[], insertAt: number) => void;
 }) {
@@ -21,6 +24,7 @@ export function Sidebar({
   const drag = useRef<{ index: number; group: number[]; y: number; active: boolean; at: number | null } | null>(null);
   const suppressClick = useRef(false);
   const pages = Array.from({ length: numPages }, (_, index) => index);
+  const marker = insertAt ?? fileInsertAt;
 
   function insertionIndex(clientY: number, list: HTMLElement) {
     const buttons = [...list.querySelectorAll<HTMLButtonElement>(".q-thumb")];
@@ -44,7 +48,7 @@ export function Sidebar({
           index={index}
           current={page === index + 1}
           selected={selected.includes(index)}
-          insert={insertAt === index ? "before" : insertAt === numPages && index === numPages - 1 ? "after" : undefined}
+          insert={marker === index ? "before" : marker === numPages && index === numPages - 1 ? "after" : undefined}
           onSelect={(thumb, event) => {
             if (suppressClick.current) {
               suppressClick.current = false;
