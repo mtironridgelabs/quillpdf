@@ -69,7 +69,7 @@ export function CropLayer({
       className="q-crop"
       onPointerDown={(event) => {
         const viewport = viewportRef.current;
-        if (!viewport || event.button !== 0) return;
+        if (!viewport || event.button !== 0 || event.altKey) return;
         event.preventDefault();
         event.stopPropagation();
         event.currentTarget.setPointerCapture(event.pointerId);

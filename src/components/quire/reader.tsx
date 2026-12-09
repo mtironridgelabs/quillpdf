@@ -20,13 +20,17 @@ import {
 } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import * as Dialog from "@radix-ui/react-dialog";
+import { ColumnSelectButton } from "@/components/quire/column-select";
 import { InsertDialog } from "@/components/quire/insert-dialog";
 import { LicensesDialog } from "@/components/quire/licenses-dialog";
 import { LockedSaveDialog, type LockedChoice } from "@/components/quire/locked-save-dialog";
 import { LockedPagesDialog } from "@/components/quire/locked-pages-dialog";
+import { SettingsDialog } from "@/components/quire/settings-dialog";
 import { Sidebar } from "@/components/quire/sidebar";
 import { Stage, type InkStroke, type ViewMode } from "@/components/quire/stage";
 import { appUrl } from "@/lib/app-url";
+import { copyColumnSelection } from "@/lib/column-clipboard";
+import { columnCopyMessage, type Box } from "@/lib/column-select";
 import {
   extractPages,
   insertPages,
@@ -77,6 +81,7 @@ import {
   TEXT_BOX,
   TEXT_BOX_LOCKED,
 } from "@/lib/save-plan";
+import { referencePageIndex } from "@/lib/image-drop";
 import { openPdfDocument } from "@/lib/pdfjs-client";
 import type { EditorSnapshot } from "@/lib/tabs";
 import {
@@ -113,13 +118,20 @@ export type ReaderHandle = {
   confirmLeave: (kind: "document" | "window" | "update") => Promise<LeaveResult>;
   isDirty: () => boolean;
   isBusy: () => boolean;
+  isLocked: () => boolean;
+  hasDocument: () => boolean;
+  /** Size, in PDF points, of the page an image insert should match. */
+  pageBox: (beforeIndex: number) => Promise<{ width: number; height: number } | null>;
+  insertPdfPages: (bytes: Uint8Array, beforeIndex: number, count: number) => Promise<boolean>;
 };
 
 type ReaderProps = {
   ref?: Ref<ReaderHandle>;
-  launch?: { name: string; bytes: Uint8Array; sourcePath: string | null };
+  launch?: { name: string; bytes: Uint8Array; sourcePath: string | null; unsaved?: boolean };
   active?: boolean;
   hosted?: boolean;
+  /** Insertion line for images dragged over this document's thumbnails. */
+  imageInsertAt?: number | null;
   onOpenFile?: (name: string, bytes: Uint8Array, sourcePath: string | null) => void;
   onDirty?: (dirty: boolean) => void;
   onIdentity?: (name: string, sourcePath: string | null) => void | Promise<void>;
@@ -190,6 +202,7 @@ export function Reader({
   launch,
   active = true,
   hosted = false,
+  imageInsertAt = null,
   onOpenFile,
   onDirty,
   onIdentity,
@@ -227,7 +240,7 @@ export function Reader({
   const [page, setPage] = useState(1);
   const [pageText, setPageText] = useState("1");
   const [selected, setSelected] = useState<number[]>([]);
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirty] = useState(() => launch?.unsaved === true);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
   const leaveIntent = useRef<"document" | "window" | "update">("document");
@@ -254,6 +267,7 @@ export function Reader({
   onLoadFailedRef.current = onLoadFailed;
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<ViewMode>("fit-width");
+  const [columnSelect, setColumnSelect] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [presenting, setPresenting] = useState(false);
   const [inking, setInking] = useState(false);
@@ -279,6 +293,7 @@ export function Reader({
   const [notes, setNotes] = useState<HeldNote[]>([]);
   const [answerDrop, setAnswerDrop] = useState<AnswerDrop | null>(null);
   const [licensesOpen, setLicensesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [cropping, setCropping] = useState(false);
   const [cropAll, setCropAll] = useState(false);
   const [cropBox, setCropBox] = useState<CropBox | null>(null);
@@ -303,7 +318,8 @@ export function Reader({
     lockedPrompt ||
     pageLock ||
     insertOpen ||
-    licensesOpen;
+    licensesOpen ||
+    settingsOpen;
   const numPages = doc?.pdf.numPages ?? 0;
 
   const goTo = useCallback((next: number) => {
@@ -390,7 +406,7 @@ export function Reader({
   }, []);
 
   const loadBytes = useCallback(
-    async (name: string, bytes: Uint8Array, sourcePath: string | null) => {
+    async (name: string, bytes: Uint8Array, sourcePath: string | null, unsaved = false) => {
       if (busyRef.current) return;
       const session = ++sessionRef.current;
       dropEpoch.current += 1;
@@ -402,7 +418,7 @@ export function Reader({
         syncUndo();
         rotationRef.current = 0;
         setRotation(0);
-        setDirty(false);
+        setDirty(unsaved);
         setPresenting(false);
         setCropping(false);
         setCropBox(null);
@@ -825,6 +841,22 @@ export function Reader({
     setZoom((value) => Math.min(3, Math.max(0.5, value * factor)));
   }, []);
 
+  const copyColumn = useCallback(async (pageNumber: number, box: Box) => {
+    const bytes = bytesRef.current;
+    if (!bytes) return;
+    try {
+      const result = await copyColumnSelection(bytes, pageNumber - 1, box);
+      if (result.status === "stale") return;
+      if (result.status === "empty") {
+        toast("No text in that box.");
+        return;
+      }
+      toast.success(columnCopyMessage(result.rows, result.columns));
+    } catch (error) {
+      toast.error(invokeMessage(error, "Couldn't copy that column."));
+    }
+  }, []);
+
   const onSpyPage = useCallback((next: number) => {
     setPage((current) => (current === next ? current : next));
   }, []);
@@ -960,8 +992,35 @@ export function Reader({
       confirmLeave,
       isDirty: () => dirtyRef.current,
       isBusy: () => busyRef.current,
+      isLocked: () => lockedRef.current,
+      hasDocument: () => pdfRef.current != null,
+      pageBox: async (beforeIndex: number) => {
+        const pdf = pdfRef.current;
+        if (!pdf || pdf.numPages < 1) return null;
+        const index = referencePageIndex(beforeIndex, pdf.numPages);
+        const sheet = await pdf.getPage(index + 1);
+        const view = sheet.getViewport({ scale: 1 });
+        if (
+          !Number.isFinite(view.width) ||
+          !Number.isFinite(view.height) ||
+          view.width <= 0 ||
+          view.height <= 0
+        ) {
+          return null;
+        }
+        return { width: view.width, height: view.height };
+      },
+      insertPdfPages: (bytes: Uint8Array, beforeIndex: number, count: number) => {
+        if (count < 1) return Promise.resolve(false);
+        const indices = Array.from({ length: count }, (_, index) => index);
+        return edit(
+          (current) => insertPages(current, bytes, indices, beforeIndex),
+          beforeIndex + 1,
+          { kind: "insert", beforeIndex, count },
+        );
+      },
     }),
-    [confirmLeave],
+    [confirmLeave, edit],
   );
 
   const requestClose = useCallback(() => {
@@ -1075,13 +1134,14 @@ export function Reader({
     pageLock,
     insertOpen,
     licensesOpen,
+    settingsOpen,
   ]);
 
   const launchStarted = useRef(false);
   useEffect(() => {
     if (!launch || launchStarted.current) return;
     launchStarted.current = true;
-    void loadBytes(launch.name, launch.bytes, launch.sourcePath);
+    void loadBytes(launch.name, launch.bytes, launch.sourcePath, launch.unsaved === true);
   }, [launch, loadBytes]);
 
   const finishLeaveRef = useRef(finishLeave);
@@ -1093,6 +1153,7 @@ export function Reader({
     setAnswerDrop(null);
     setPageLock(false);
     setLicensesOpen(false);
+    setSettingsOpen(false);
     if (lockedChoice.current) {
       const resolve = lockedChoice.current;
       lockedChoice.current = null;
@@ -1295,6 +1356,10 @@ export function Reader({
         cropping: croppingRef.current,
       });
       if (cropAction && !dialogRef.current && !fillingRef.current && !presentingRef.current) {
+        // Alt+drag is a column select. Escape ends that drag and leaves crop mode on.
+        if (cropAction === "cancel" && document.querySelector(".q-stage[data-column-drag='true']")) {
+          return;
+        }
         event.preventDefault();
         if (cropAction === "cancel") cancelCrop();
         else void applyCrop();
@@ -1548,6 +1613,11 @@ export function Reader({
                 Licenses
               </button>
             ) : null}
+            {!doc ? (
+              <button type="button" className="q-btn" onClick={() => setSettingsOpen(true)}>
+                Settings
+              </button>
+            ) : null}
             {doc ? (
               <>
                 <span className="q-group">
@@ -1675,6 +1745,7 @@ export function Reader({
                       }
                       setCropping((value) => {
                         if (value) setCropBox(null);
+                        else setColumnSelect(false);
                         return !value;
                       });
                     }}
@@ -1726,6 +1797,18 @@ export function Reader({
                     <Plus {...icon} />
                   </button>
                 </span>
+                <ColumnSelectButton
+                  pressed={columnSelect}
+                  onToggle={() =>
+                    setColumnSelect((value) => {
+                      if (!value) {
+                        setCropping(false);
+                        setCropBox(null);
+                      }
+                      return !value;
+                    })
+                  }
+                />
                 <span className="q-group">
                   <span className="q-page-field">
                     <button
@@ -1808,6 +1891,9 @@ export function Reader({
                     Save a copy
                   </button>
                 </span>
+                <button type="button" className="q-btn" onClick={() => setSettingsOpen(true)}>
+                  Settings
+                </button>
               </>
             ) : null}
           </div>
@@ -1857,6 +1943,7 @@ export function Reader({
               numPages={numPages}
               page={page}
               selected={selected}
+              fileInsertAt={imageInsertAt}
               onSelect={(index, event) => {
                 goTo(index + 1);
                 setSelected((current) => {
@@ -1942,6 +2029,17 @@ export function Reader({
                 : null
             }
             crop={cropping ? { box: cropBox, onBox: setCropBox } : null}
+            column={
+              presenting || filling
+                ? null
+                : {
+                    armed: columnSelect,
+                    onSelect: (pageNumber, box) => {
+                      void copyColumn(pageNumber, box);
+                    },
+                    onDisarm: () => setColumnSelect(false),
+                  }
+            }
             onPage={onSpyPage}
             onZoom={onZoom}
           />
@@ -2158,6 +2256,7 @@ export function Reader({
         }}
       />
       <LicensesDialog open={licensesOpen && showDialogs} onClose={() => setLicensesOpen(false)} />
+      <SettingsDialog open={settingsOpen && showDialogs} onClose={() => setSettingsOpen(false)} />
       {hosted ? null : <Toaster position="bottom-center" toastOptions={{ className: "q-toast" }} />}
     </div>
   );

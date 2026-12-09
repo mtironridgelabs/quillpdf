@@ -545,6 +545,53 @@
   margin-top: 16px;
 }
 
+.q-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.q-option {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-paper);
+  cursor: pointer;
+}
+
+.q-option:has(input:checked) {
+  border-color: var(--color-ink);
+}
+
+.q-option input {
+  margin-top: 3px;
+  flex: none;
+}
+
+.q-option span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.9375rem;
+}
+
+.q-option small {
+  color: var(--color-slate);
+  font-size: 0.8125rem;
+}
+
+.q-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 0.9375rem;
+}
+
 .q-licenses {
   width: min(52rem, calc(100vw - 32px));
   max-height: min(44rem, calc(100dvh - 32px));
@@ -655,6 +702,38 @@
 
 .textLayer ::selection {
   background: color-mix(in srgb, var(--color-forest) 35%, transparent);
+}
+
+.q-column-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.q-column-box {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1.5px solid var(--color-forest);
+  background: color-mix(in srgb, var(--color-forest) 22%, transparent);
+  border-radius: 2px;
+}
+
+.q-stage[data-column="true"],
+.q-stage[data-column-drag="true"],
+.q-stage[data-column="true"] .q-sheet,
+.q-stage[data-column-drag="true"] .q-sheet {
+  cursor: crosshair;
+}
+
+.q-stage[data-column="true"] .textLayer,
+.q-stage[data-column-drag="true"] .textLayer {
+  user-select: none;
+  pointer-events: none;
+}
+
+.q-stage[data-column="true"] {
+  touch-action: none;
 }
 
 @media (max-width: 720px) {

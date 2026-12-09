@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
+import { ColumnSelectLayer, type ColumnDrag } from "@/components/quire/column-select";
 import { CropLayer } from "@/components/quire/crop-layer";
 import { PagePaint } from "@/components/quire/paint";
 import { FillLayer, type PageNote } from "@/components/quire/fill-layer";
@@ -48,6 +49,7 @@ export function Stage({
   ink = null,
   fill = null,
   crop = null,
+  column = null,
   onPage,
   onZoom,
 }: {
@@ -60,6 +62,7 @@ export function Stage({
   ink?: Ink | null;
   fill?: Fill | null;
   crop?: { box: CropBox | null; onBox: (box: CropBox | null) => void } | null;
+  column?: ColumnDrag | null;
   onPage: (page: number) => void;
   onZoom: (factor: number) => void;
 }) {
@@ -211,6 +214,8 @@ export function Stage({
               <article
                 key={index}
                 data-page={index + 1}
+                data-point-width={size.w}
+                data-point-height={size.h}
                 className="q-sheet"
                 style={{ width: size.w * scale, height: size.h * scale }}
               >
@@ -245,6 +250,13 @@ export function Stage({
               </article>
             );
           })}
+          {column ? (
+            <ColumnSelectLayer
+              armed={column.armed}
+              onSelect={column.onSelect}
+              onDisarm={column.onDisarm}
+            />
+          ) : null}
           {ink ? (
             <InkLayer
               active={ink.active}

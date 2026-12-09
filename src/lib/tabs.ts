@@ -20,6 +20,8 @@ export type EditorSnapshot = {
 export type OpenFile = {
   name: string;
   sourcePath: string | null;
+  /** A PDF created here that has not been saved yet. */
+  unsaved?: boolean;
 };
 
 export type DocumentTab = {
@@ -139,7 +141,7 @@ export function openFile(session: TabSession, file: OpenFile, id: string): OpenR
     id,
     name: file.name,
     sourcePath: file.sourcePath,
-    dirty: false,
+    dirty: file.unsaved === true,
     editor: freshEditor(),
   };
   return {

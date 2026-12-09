@@ -1,4 +1,6 @@
 import { packPrefixed, unpackPrefixed } from "./byte-prefix.ts";
+import type { PageChars } from "./column-select.ts";
+import { dropClientPoint, type ImagePageChoice } from "./image-drop.ts";
 import { drainOpenedPdfs } from "./open-queue.ts";
 import { type FillReport, type FillResult, type FillStatus } from "./fill-report.ts";
 import { invokeMessage } from "./invoke-message.ts";
@@ -71,20 +73,89 @@ export async function listenForOpenedPdfs(
   return unlisten;
 }
 
-/** Outline while files are dragged over the window. The shell opens a drop. */
+/**
+ * Outline while files are dragged over the window, and report the pointer in
+ * CSS pixels. The shell opens the drop. This listener ignores file names.
+ */
 export async function listenForFileDropHover(
-  onHover: (hovering: boolean) => void,
+  onHover: (hovering: boolean, point: { x: number; y: number } | null) => void,
 ): Promise<() => void> {
   if (!desktopShell) return () => {};
   const { getCurrentWebview } = await import("@tauri-apps/api/webview");
   return getCurrentWebview().onDragDropEvent((event) => {
     const kind = event.payload.type;
     if (kind === "enter" || kind === "over") {
-      onHover(true);
+      const scale = typeof window === "undefined" ? 1 : window.devicePixelRatio || 1;
+      onHover(true, dropClientPoint(event.payload.position, scale));
       return;
     }
-    if (kind === "leave" || kind === "drop") onHover(false);
+    if (kind === "leave" || kind === "drop") onHover(false, null);
   });
+}
+
+export type ImageDropNotice = { id: number; x: number; y: number };
+
+export type ImageClaim = { count: number; skipped: number; message: string };
+
+/** The shell read a JPG/PNG drop. `id` is the batch it is holding. */
+export async function listenForImageDrops(
+  onDrop: (drop: ImageDropNotice) => void,
+): Promise<() => void> {
+  if (!desktopShell) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ImageDropNotice>("quill-image-drop", (event) => {
+    const drop = event.payload;
+    if (!drop || !Number.isFinite(drop.id)) return;
+    onDrop({
+      id: drop.id,
+      x: Number.isFinite(drop.x) ? drop.x : 0,
+      y: Number.isFinite(drop.y) ? drop.y : 0,
+    });
+  });
+}
+
+export async function claimImageDrop(id: number): Promise<ImageClaim> {
+  if (!desktopShell) throw new Error("Image pages are only available in the Windows app.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    const claim = await invoke<ImageClaim>("claim_image_drop", { id });
+    return {
+      count: Number.isFinite(claim?.count) ? claim.count : 0,
+      skipped: Number.isFinite(claim?.skipped) ? claim.skipped : 0,
+      message: typeof claim?.message === "string" ? claim.message : "",
+    };
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't read those images."));
+  }
+}
+
+/** Turn a claimed image batch into PDF bytes. The shell already read the files. */
+export async function composeImagePdf(request: {
+  id: number;
+  mode: ImagePageChoice;
+  pageWidth?: number;
+  pageHeight?: number;
+}): Promise<Uint8Array> {
+  if (!desktopShell) throw new Error("Image pages are only available in the Windows app.");
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    const payload = await invoke<ArrayBuffer>("compose_image_pdf", request);
+    const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+    if (bytes.byteLength > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE);
+    return bytes;
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't make a PDF from those images."));
+  }
+}
+
+export async function discardImageDrop(id: number): Promise<void> {
+  if (!desktopShell) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    await invoke("discard_image_drop", { id });
+  } catch {
+    // The batch is already gone, or the shell is closing.
+  }
 }
 
 type RawField = { name?: string; status?: string; detail?: string };
@@ -204,6 +275,19 @@ export async function savePdfWithDialog(
     throw new Error(
       invokeMessage(error, "Couldn't save the PDF. The file you chose was not changed."),
     );
+  }
+}
+
+/** Character boxes for one page, from PDFium. Page indexes start at 0. Windows only. */
+export async function readPageChars(bytes: Uint8Array, page: number): Promise<PageChars> {
+  if (!desktopShell) {
+    throw new Error("Column copy reads the page with PDFium, which is only in the Windows app.");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    return await invoke<PageChars>("page_chars", packPrefixed({ page }, bytes));
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't read the text on this page."));
   }
 }
 
