@@ -151,9 +151,9 @@ pub fn release_locked_form(
 
 /// Load PDFium once and run `run` while that lock is held.
 /// PDFium is not re-entrant between calls.
-pub fn with_library<T>(
+pub(crate) fn with_pdfium<T>(
     library: &Path,
-    run: impl FnOnce(&dyn PdfiumLibraryBindings) -> Result<T, String>,
+    run: impl FnOnce(&Pdfium) -> Result<T, String>,
 ) -> Result<T, String> {
     let mut slot = PDFIUM
         .lock()
@@ -163,7 +163,7 @@ pub fn with_library<T>(
         *slot = Some(Pdfium::new(bindings));
     }
     let pdfium = slot.as_ref().expect("pdfium");
-    run(pdfium.bindings())
+    run(pdfium)
 }
 
 fn run_pdfium<T>(
@@ -174,7 +174,7 @@ fn run_pdfium<T>(
     if bytes.is_empty() {
         return Err("Quill couldn't read this PDF.".into());
     }
-    with_library(library, run)
+    with_pdfium(library, |pdfium| run(pdfium.bindings()))
 }
 
 fn library_error(err: &PdfiumError) -> String {

@@ -69,7 +69,7 @@ export function ImagePageDialog({
               </label>
             ))}
           </div>
-          <label className="q-check">
+          <label className="q-remember">
             <input
               type="checkbox"
               checked={remember}

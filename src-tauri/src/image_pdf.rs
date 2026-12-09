@@ -8,7 +8,7 @@ use std::ptr;
 
 use pdfium_render::prelude::*;
 
-use crate::pdfium_fill::with_library;
+use crate::pdfium_fill::with_pdfium;
 
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Uncompressed BGRA stays inside the same ceiling as a PDF Quill will hold.
@@ -295,8 +295,8 @@ pub fn images_to_pdf(
     for image in images {
         ready.push(prepare_image(image)?);
     }
-    with_library(library, |bindings| unsafe {
-        write_image_pdf(bindings, &ready, mode)
+    with_pdfium(library, |pdfium| unsafe {
+        write_image_pdf(pdfium.bindings(), &ready, mode)
     })
 }
 
@@ -1238,7 +1238,8 @@ mod tests {
     }
 
     fn page_size(library: &Path, bytes: &[u8], index: i32) -> Result<(i32, (f64, f64)), String> {
-        with_library(library, |bindings| unsafe {
+        with_pdfium(library, |pdfium| unsafe {
+            let bindings = pdfium.bindings();
             let document = bindings.FPDF_LoadMemDocument64(bytes, Some(""));
             if document.is_null() {
                 return Err("reload".into());
