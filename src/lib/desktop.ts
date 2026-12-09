@@ -1,4 +1,5 @@
 import { packPrefixed, unpackPrefixed } from "./byte-prefix.ts";
+import type { PageChars } from "./column-select.ts";
 import { drainOpenedPdfs } from "./open-queue.ts";
 import { type FillReport, type FillResult, type FillStatus } from "./fill-report.ts";
 import { invokeMessage } from "./invoke-message.ts";
@@ -204,6 +205,19 @@ export async function savePdfWithDialog(
     throw new Error(
       invokeMessage(error, "Couldn't save the PDF. The file you chose was not changed."),
     );
+  }
+}
+
+/** Character boxes for one page, from PDFium. Page indexes start at 0. Windows only. */
+export async function readPageChars(bytes: Uint8Array, page: number): Promise<PageChars> {
+  if (!desktopShell) {
+    throw new Error("Column copy reads the page with PDFium, which is only in the Windows app.");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  try {
+    return await invoke<PageChars>("page_chars", packPrefixed({ page }, bytes));
+  } catch (error) {
+    throw new Error(invokeMessage(error, "Quill couldn't read the text on this page."));
   }
 }
 

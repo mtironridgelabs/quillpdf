@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import * as Dialog from "@radix-ui/react-dialog";
+import { ColumnSelectButton } from "@/components/quire/column-select";
 import { InsertDialog } from "@/components/quire/insert-dialog";
 import { LicensesDialog } from "@/components/quire/licenses-dialog";
 import { LockedSaveDialog, type LockedChoice } from "@/components/quire/locked-save-dialog";
@@ -26,6 +27,8 @@ import { LockedPagesDialog } from "@/components/quire/locked-pages-dialog";
 import { Sidebar } from "@/components/quire/sidebar";
 import { Stage, type InkStroke, type ViewMode } from "@/components/quire/stage";
 import { appUrl } from "@/lib/app-url";
+import { copyColumnSelection } from "@/lib/column-clipboard";
+import { columnCopyMessage, type Box } from "@/lib/column-select";
 import {
   extractPages,
   insertPages,
@@ -250,6 +253,7 @@ export function Reader({
   onLoadFailedRef.current = onLoadFailed;
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<ViewMode>("fit-width");
+  const [columnSelect, setColumnSelect] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [presenting, setPresenting] = useState(false);
   const [inking, setInking] = useState(false);
@@ -798,6 +802,22 @@ export function Reader({
 
   const onZoom = useCallback((factor: number) => {
     setZoom((value) => Math.min(3, Math.max(0.5, value * factor)));
+  }, []);
+
+  const copyColumn = useCallback(async (pageNumber: number, box: Box) => {
+    const bytes = bytesRef.current;
+    if (!bytes) return;
+    try {
+      const result = await copyColumnSelection(bytes, pageNumber - 1, box);
+      if (result.status === "stale") return;
+      if (result.status === "empty") {
+        toast("No text in that box.");
+        return;
+      }
+      toast.success(columnCopyMessage(result.rows, result.columns));
+    } catch (error) {
+      toast.error(invokeMessage(error, "Couldn't copy that column."));
+    }
   }, []);
 
   const onSpyPage = useCallback((next: number) => {
@@ -1610,6 +1630,10 @@ export function Reader({
                     <Plus {...icon} />
                   </button>
                 </span>
+                <ColumnSelectButton
+                  pressed={columnSelect}
+                  onToggle={() => setColumnSelect((value) => !value)}
+                />
                 <span className="q-group">
                   <span className="q-page-field">
                     <button
@@ -1801,6 +1825,17 @@ export function Reader({
                     },
                   }
                 : null
+            }
+            column={
+              presenting || filling
+                ? null
+                : {
+                    armed: columnSelect,
+                    onSelect: (pageNumber, box) => {
+                      void copyColumn(pageNumber, box);
+                    },
+                    onDisarm: () => setColumnSelect(false),
+                  }
             }
             onPage={onSpyPage}
             onZoom={onZoom}

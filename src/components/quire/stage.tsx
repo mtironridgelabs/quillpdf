@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PDFDocumentProxy } from "pdfjs-dist";
+import { ColumnSelectLayer, type ColumnDrag } from "@/components/quire/column-select";
 import { PagePaint } from "@/components/quire/paint";
 import { FillLayer, type PageNote } from "@/components/quire/fill-layer";
 import { nextViewBox, pageAfterSpy, pageScale, rememberScroll } from "@/lib/stage-view";
@@ -45,6 +46,7 @@ export function Stage({
   scrollBlock = "nearest",
   ink = null,
   fill = null,
+  column = null,
   onPage,
   onZoom,
 }: {
@@ -56,6 +58,7 @@ export function Stage({
   scrollBlock?: ScrollLogicalPosition;
   ink?: Ink | null;
   fill?: Fill | null;
+  column?: ColumnDrag | null;
   onPage: (page: number) => void;
   onZoom: (factor: number) => void;
 }) {
@@ -207,6 +210,8 @@ export function Stage({
               <article
                 key={index}
                 data-page={index + 1}
+                data-point-width={size.w}
+                data-point-height={size.h}
                 className="q-sheet"
                 style={{ width: size.w * scale, height: size.h * scale }}
               >
@@ -232,6 +237,13 @@ export function Stage({
               </article>
             );
           })}
+          {column ? (
+            <ColumnSelectLayer
+              armed={column.armed}
+              onSelect={column.onSelect}
+              onDisarm={column.onDisarm}
+            />
+          ) : null}
           {ink ? (
             <InkLayer
               active={ink.active}
